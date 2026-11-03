@@ -90,6 +90,12 @@ fi
 # code, so each is named here, as "source;folder in the program". Without
 # colour_presets.json camera 2 would name stripe colours from the marker
 # app's defaults instead of its own calibrated ones.
+#
+# The MySQL driver's pure-Python mode loads its error messages
+# (locales.eng) and login plugins by name while connecting, so the build
+# can't see them; --collect-submodules mysql.connector bundles them all.
+# Without them every database error shows as "No localization support
+# for language 'eng'" and logins that need a missing plugin fail.
 DATA_FILES=(vision_engine/stripes/colour_presets.json)
 ADD_DATA=()
 for file in "${DATA_FILES[@]}"; do
@@ -104,6 +110,7 @@ step "Building $EXE_NAME.exe"
     --contents-directory . \
     --distpath build/dist --workpath build/work --specpath build \
     --collect-all customtkinter \
+    --collect-submodules mysql.connector \
     --hidden-import babel.numbers \
     --hidden-import pynput.keyboard._win32 \
     --hidden-import pynput.mouse._win32 \
