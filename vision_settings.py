@@ -2599,28 +2599,22 @@ def _prompt_part_number(parent, title, prompt, taken=()):
 # Camera configuration
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _open_camera_dialog(parent, source=None, title="Inspection Camera",
-                        check_key=None, allow_check_change=None, picture=False):
+def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=False):
     """Pick and verify a camera. Returns True if the config changed.
 
     `source` names the camera in camera_cfg.ini; by default it is the one
-    template matching uses. `check_key` names the vision_config.json
-    setting that turns this camera's check of the parts on or off, and adds
-    a box for it; `allow_check_change(window)` is asked when the box is
-    clicked, and returns False to leave it as it was. With `picture`, a
-    camera that has picture controls gets them here; they are set from
-    Vision Settings only, and the Test console's cameras open with them.
+    template matching uses. With `picture`, a camera that has picture
+    controls gets them here, and the Test console's cameras open with them.
     """
     if not _cv2_ok or not _pil_ok:
         messagebox.showerror("Camera", "OpenCV and Pillow are required.", parent=parent)
         return False
 
-    from vision_engine import camera, load_vision_config, save_vision_config
+    from vision_engine import camera
 
     cam = _load_cam_cfg(source)
 
-    # Taller with the camera's on/off box, so Re-scan still fits beneath it
-    win = _dialog(parent, "Camera Configuration", 820, 680 if check_key else 580)
+    win = _dialog(parent, "Camera Configuration", 820, 580)
     _dialog_header(win, title, "The preview is the exact feed inspection will use.")
 
     alive = {"v": True}
@@ -2654,37 +2648,6 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera",
     card = _card(rail, "Device", icon="camera")
     card.pack(fill="x")
     cb_body = card.body
-
-    # Whether this camera checks the parts at all
-    check_var = tk.BooleanVar(value=True)
-    check_was = None
-    check_allowed = {"v": allow_check_change is None}
-
-    def _on_check():
-        # The tick only changes after a login
-        if check_allowed["v"]:
-            return
-        wanted = check_var.get()
-        check_var.set(not wanted)
-        if allow_check_change(win):
-            check_allowed["v"] = True
-            check_var.set(wanted)
-
-    if check_key:
-        v_cfg = load_vision_config()
-        # Before each camera had its own setting, one turned both on or off
-        check_was = bool(v_cfg.get(check_key, v_cfg.get("vision_enabled", True)))
-        check_var.set(check_was)
-        ctk.CTkCheckBox(cb_body, text="Check parts with this camera", variable=check_var,
-                        command=_on_check, bg_color=PANEL, fg_color=ui.NAVY, hover_color=ui.ACCENT_ACTIVE,
-                        border_color=ui.BORDER_STRONG, text_color=TXT,
-                        checkbox_width=22, checkbox_height=22, corner_radius=4,
-                        font=(FONT, 11, "bold")).pack(fill="x")
-        tk.Label(cb_body, text="When off, it takes no picture and does not judge the "
-                               "part.",
-                 bg=PANEL, fg=TXT_FAINT, font=(FONT, 10), wraplength=215,
-                 justify="left", anchor="w").pack(fill="x", padx=(30, 0), pady=(2, 10))
-        tk.Frame(cb_body, bg=LINE, height=1).pack(fill="x", pady=(0, 10))
 
     tk.Label(cb_body, text="Camera", bg=PANEL, fg=TXT_DIM, font=(FONT, 11),
              anchor="w").pack(fill="x")
@@ -2970,7 +2933,6 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera",
     def _save():
         idx = _selected_index()
         w, h = [int(v) for v in res_var.get().split("x")]
-        check_now = check_var.get()
         if idx >= 0 and stream["s"] is not None and stream["s"].latest() is None:
             if not messagebox.askyesno(
                     "No Preview",
@@ -2982,10 +2944,6 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera",
             if tuned and idx >= 0 and pic["touched"]:
                 save_picture_controls(source, _controls_now())
                 pic["kept"] = True
-            if check_key and check_now != check_was:
-                v_cfg = load_vision_config()
-                v_cfg[check_key] = check_now
-                save_vision_config(v_cfg)
         except OSError as e:
             messagebox.showerror("Camera", "Could not save the camera:\n\n%s" % e,
                                  parent=win)

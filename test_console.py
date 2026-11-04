@@ -31,8 +31,7 @@ try:
     import numpy as np
     from vision_engine import camera, captures
     from vision_engine.stripes import stripe_check
-    from vision_engine import (VisionController, load_camera_config, load_vision_config,
-                               save_vision_config)
+    from vision_engine import VisionController, load_camera_config, load_vision_config
 except ImportError:
     camera = captures = stripe_check = None
 
@@ -106,7 +105,7 @@ class LiveCameraView(tk.Frame):
 
     REFRESH_MS = 80
 
-    def __init__(self, parent, height, font, idle_fill, on_click=None):
+    def __init__(self, parent, height, font, idle_fill):
         super().__init__(parent, bg='black')
         box = tk.Frame(self, bg='black', height=height)
         box.pack(fill="x")
@@ -116,10 +115,6 @@ class LiveCameraView(tk.Frame):
         self.strip = tk.Label(self, text="STATUS", bg=idle_fill, fg='black',
                               font=(font, 12, 'bold'))
         self.strip.pack(fill="x")
-        if on_click:
-            # Click the picture to choose which camera feeds it
-            self.picture.configure(cursor="hand2")
-            self.picture.bind("<Button-1>", lambda e: on_click())
         self.stream = None
         self.held = None
         self.photo = None
@@ -699,8 +694,7 @@ class EOLTesterGUI:
             self.root.after(180, lambda: self.start_button.configure(fg_color=ui.SUCCESS))
         self.start_button.bind('<ButtonPress-1>', pressed, add='+')
 
-        # Whether each camera checks the part is set in its own setup,
-        # opened by clicking its live view; see configure_camera()
+        # Whether each camera checks the part is set in Vision Settings
         self.camera_checks = {number: self.camera_check_saved(number) for number in (1, 2)}
 
     # Where each camera's on/off choice is kept in the vision settings
@@ -719,20 +713,6 @@ class EOLTesterGUI:
     def camera_check_on(self, number):
         """Whether camera `number` checks the part in the next test started."""
         return stripe_check is not None and self.camera_checks.get(number, False)
-
-    def allow_camera_check_change(self, number, window):
-        """Ask for a login before a camera is turned on or off in its setup.
-
-        Turning a camera off lets parts pass without it, so the change needs
-        the same login as Settings and Vision Settings.
-        """
-        from login_form import prompt_login
-
-        user = prompt_login(window)
-        if user is None:
-            return False    # the box just stays as it was
-        self.camera_check_user = user
-        return True
 
     def ask_lot_size(self):
         """Ask for the loaded part's lot size in a pop-up. True once one is set.
@@ -1028,11 +1008,9 @@ class EOLTesterGUI:
         # missing parts (its verdict comes from the PLC); camera 2 checks the
         # stripes on the cable, judged by the app itself.
         live_height = round(self.LIVE_HEIGHT * self.image_scale)
-        self.cam1_view = LiveCameraView(group(0, "CAMERA 1"), live_height, self.FONT, self.SKY,
-                                        on_click=lambda: self.configure_camera(1))
+        self.cam1_view = LiveCameraView(group(0, "CAMERA 1"), live_height, self.FONT, self.SKY)
         self.cam1_view.pack(fill="both", expand=True, padx=6, pady=(0, 6))
-        self.cam2_view = LiveCameraView(group(1, "CAMERA 2"), live_height, self.FONT, self.SKY,
-                                        on_click=lambda: self.configure_camera(2))
+        self.cam2_view = LiveCameraView(group(1, "CAMERA 2"), live_height, self.FONT, self.SKY)
         self.cam2_view.pack(fill="both", expand=True, padx=6, pady=(0, 6))
         self.show_camera_idle(1)
         self.show_camera_idle(2)
@@ -1912,8 +1890,8 @@ class EOLTesterGUI:
         messagebox.showerror(
             "Test Aborted",
             f"The test was not started: {names} {verb} not configured.\n\n"
-            "Click the camera's picture on this screen to choose its device, then "
-            "start the test again. To test without a camera, untick its CAM box.",
+            "Choose its device in Vision Settings, then start the test again. "
+            "To test without a camera, turn its check off there.",
             parent=self.root)
         return False
 
@@ -1925,7 +1903,7 @@ class EOLTesterGUI:
             if index >= 0 and source not in self.camera_streams:
                 self.camera_streams[source] = camera.acquire(index, width, height)
             self.camera_view(number).set_stream(self.camera_streams.get(source),
-                                                "Not set up\n(click to choose)")
+                                                "Not set up\n(see Vision Settings)")
 
     def stop_camera_streams(self, note=""):
         for view in (self.cam1_view, self.cam2_view):
@@ -1933,43 +1911,6 @@ class EOLTesterGUI:
         for stream in self.camera_streams.values():
             stream.release()
         self.camera_streams = {}
-
-    def configure_camera(self, number):
-        """Choose the device for camera 1 or 2, from its live view.
-
-        The dialog looks for cameras by opening each device in turn, and a
-        device can only be opened once at a time, so the console lets go of
-        its cameras while the dialog is open and takes them back after.
-        """
-        if stripe_check is None:
-            return
-        if self.camera_check_running:
-            self.safe_update_message("Wait for the camera check to finish.", "red")
-            return
-        import vision_settings
-        self.stop_camera_streams("Setting up…")
-        was_on = self.camera_check_saved(number)
-        self.camera_check_user = None
-        try:
-            vision_settings._open_camera_dialog(
-                self.root, self.camera_source(number), f"Camera {number}",
-                check_key=self.CAMERA_CHECK_KEYS[number],
-                allow_check_change=lambda window: self.allow_camera_check_change(number,
-                                                                                  window))
-        finally:
-            self.start_camera_streams()
-
-        # It applies from the next test started
-        on = self.camera_check_saved(number)
-        self.camera_checks[number] = on
-        self.show_camera_idle(number)
-        if on != was_on:
-            self.log_operator_action(f"CAM{number}_CHECK",
-                                     f"{'On' if on else 'Off'} by {self.camera_check_user}")
-            self.safe_update_message(
-                f"Camera {number} check on - it checks each part." if on else
-                f"Camera {number} check off - it will not check the parts.",
-                "green" if on else "red")
 
     def grab_camera(self, number):
         """A frame from camera `number`, or None if it isn't a USB camera set up here."""

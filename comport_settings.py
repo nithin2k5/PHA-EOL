@@ -22,9 +22,9 @@ class DeviceRow:
 
 
 class ComPortSettings:
-    # The machine carries four loadcells and two barcode cameras.
+    # The machine carries four loadcells. Its cameras are set up in
+    # Vision Settings.
     LOADCELL_COUNT = 4
-    CAMERA_COUNT = 2
     BAUD_RATES = [9600, 19200, 38400, 57600, 115200]
 
     # Device table columns: heading and minimum width. The last one takes
@@ -48,9 +48,6 @@ class ComPortSettings:
         self.lvdt_port = None
         self.lvdt_thread = None
         self.lvdt_running = False
-
-        # Camera combos, keyed by camera number
-        self.camera_combos = {}
 
         # Get machine ID from environment variable
         self.machine_id = config.get('MACHINE_ID', 'Not Set')
@@ -149,8 +146,6 @@ class ComPortSettings:
         for i in range(1, self.LOADCELL_COUNT + 1):
             self.add_loadcell_row(i)
         self.add_lvdt_row()
-        for i in range(1, self.CAMERA_COUNT + 1):
-            self.add_camera_row(i)
 
     def add_row(self, device):
         """Start a table row, returning one cell frame per column."""
@@ -254,13 +249,6 @@ class ComPortSettings:
             self.lvdt_value_entries[name] = entry
 
         self.lvdt_status_label = self.status_label(cells[5], "Not connected")
-
-    def add_camera_row(self, camera_num):
-        """A camera only needs the port and baud rate it is wired on."""
-        cells = self.add_row(f"Camera {camera_num:02d}")
-        self.camera_combos[camera_num] = self.port_combos(cells)
-        self.blank_cell(cells[3])
-        self.blank_cell(cells[4])
 
     def create_options(self, parent):
         """The PLC register read and the Modbus TCP link, under the table."""
@@ -842,11 +830,6 @@ class ComPortSettings:
             config.set('LVDT_COM_PORT', self.lvdt_com_combo.get())
             config.set('LVDT_BAUD_RATE', self.lvdt_baud_combo.get())
 
-            # Save Camera settings
-            for camera_num, (com_combo, baud_combo) in self.camera_combos.items():
-                config.set(f'CAMERA_{camera_num:02d}_COM_PORT', com_combo.get())
-                config.set(f'CAMERA_{camera_num:02d}_BAUD_RATE', baud_combo.get())
-
             # Save Modbus TCP settings
             config.set('MODBUS_TCP_IP', self.ip_entry.get())
             config.set('MODBUS_TCP_PORT', self.port_entry.get())
@@ -914,13 +897,6 @@ class ComPortSettings:
                 'MODBUS_TCP_IP', 'MODBUS_TCP_PORT',
                 'LVDT_COM_PORT', 'LVDT_BAUD_RATE'
             ]
-
-            # Add camera settings
-            for i in range(1, self.CAMERA_COUNT + 1):
-                env_vars.extend([
-                    f'CAMERA_{i:02d}_COM_PORT',
-                    f'CAMERA_{i:02d}_BAUD_RATE'
-                ])
 
             # Add loadcell environment variables
             for i in range(1, self.LOADCELL_COUNT + 1):
@@ -1012,15 +988,6 @@ class ComPortSettings:
                 self.lvdt_com_combo.set(lvdt_port)
             if lvdt_baud:
                 self.lvdt_baud_combo.set(lvdt_baud)
-
-            # Restore Camera settings
-            for camera_num, (com_combo, baud_combo) in self.camera_combos.items():
-                saved_port = config.get(f'CAMERA_{camera_num:02d}_COM_PORT', '')
-                saved_baud = config.get(f'CAMERA_{camera_num:02d}_BAUD_RATE', '')
-                if saved_port:
-                    com_combo.set(saved_port)
-                if saved_baud:
-                    baud_combo.set(saved_baud)
 
             # Load Modbus TCP settings
             modbus_ip = config.get('MODBUS_TCP_IP', '')

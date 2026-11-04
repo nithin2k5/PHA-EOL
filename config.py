@@ -64,12 +64,6 @@ DEFAULTS = {
         'LVDT_COM_PORT': '',
         'LVDT_BAUD_RATE': '9600',
     },
-    'Camera': {
-        'CAMERA_01_COM_PORT': '',
-        'CAMERA_01_BAUD_RATE': '9600',
-        'CAMERA_02_COM_PORT': '',
-        'CAMERA_02_BAUD_RATE': '9600',
-    },
     'Testing': {
         'ALC_INPUT_TIME_INTERVAL': '3000',
         'PRINTED_LABEL_SCAN_TIME_INTERVAL': '4000',

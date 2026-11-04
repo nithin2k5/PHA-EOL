@@ -131,8 +131,8 @@ class HelpConsole(Page):
 
         consoles = self.card(body, "The consoles", icon='list')
         self.rows(consoles, (
-            ("COM Ports", "Serial ports for the PLC, load cells, LVDT, "
-                          "cameras and scanners."),
+            ("COM Ports", "Serial ports for the PLC, load cells, LVDT and "
+                          "scanners. The cameras are set up in Vision."),
             ("Settings", "The models each part number is tested against. "
                          "Asks for a login."),
             ("Vision", "Both cameras, each with a stripe check and an "
