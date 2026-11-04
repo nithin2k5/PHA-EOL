@@ -127,10 +127,8 @@ class AdminConsole:
         self.machine_id_var = tk.StringVar(value=self.machine_id)
         self.machine_id_entry = tk.Entry(box, textvariable=self.machine_id_var,
                                          font=ui.FONT_BODY)
-        self.machine_id_entry.grid(row=1, column=0, sticky='ew', ipady=3)
-        ui.ctk_button(box, "Save ID", icon='check', kind='primary', width=110,
-                      command=self.save_machine_id).grid(
-                          row=1, column=1, padx=(ui.PAD, 0))
+        self.machine_id_entry.grid(row=1, column=0, columnspan=2, sticky='ew', ipady=3)
+        self.machine_id_var.trace_add('write', lambda *a: self.show_save_state())
 
         self.path_vars = {}
         self.path_marks = {}
@@ -170,10 +168,35 @@ class AdminConsole:
                       "are set.").grid(row=6, column=0, columnspan=2, sticky='w',
                                        pady=(ui.PAD, 0))
 
+        # Nothing above is kept until Save is pressed; the label beside it
+        # says whether what is on screen has been saved.
+        self.save_state = tk.Label(box, bg=ui.SURFACE, font=ui.FONT_BODY_BOLD,
+                                   anchor='w')
+        self.save_state.grid(row=7, column=0, sticky='w', pady=(ui.PAD_LARGE, 0))
+        ui.ctk_button(box, "Save Settings", icon='check', kind='primary',
+                      command=self.save_settings).grid(
+                          row=7, column=1, sticky='e', padx=(ui.PAD, 0),
+                          pady=(ui.PAD_LARGE, 0))
+        self.show_save_state()
+
         ui.ctk_button(box, "Back Up Employee List", icon='download', kind='success',
                       command=self.create_backup).grid(
-                          row=7, column=0, columnspan=2, sticky='e',
+                          row=8, column=0, columnspan=2, sticky='e',
                           pady=(ui.PAD_LARGE, 0))
+
+    def unsaved(self):
+        """Whether the Machine ID or a folder on screen differs from the settings file."""
+        return (self.machine_id_var.get().strip() != config.get('MACHINE_ID', '')
+                or self.backup_paths['primary'] != config.get('PRIMARY_BACKUP_PATH', '')
+                or self.backup_paths['secondary'] != config.get('SECONDARY_BACKUP_PATH', ''))
+
+    def show_save_state(self):
+        if not hasattr(self, 'save_state'):
+            return
+        if self.unsaved():
+            self.save_state.config(text="● Unsaved changes", fg=ui.WARNING_HOVER)
+        else:
+            self.save_state.config(text="✓ Saved", fg=ui.SUCCESS)
 
     @staticmethod
     def fit_path(label, var):
@@ -431,7 +454,7 @@ class AdminConsole:
         if values is None:
             return
 
-        machine_id = self.machine_id_var.get().strip()
+        machine_id = self.machine_id  # the saved one, not unsaved typing
         if not machine_id:
             self.banner.show("Set and save the Machine ID first.", 'warning')
             self.machine_id_entry.focus_set()
@@ -558,9 +581,8 @@ class AdminConsole:
                 return
 
             self.backup_paths[path_type] = folder_path
-            config.set(f'{path_type.upper()}_BACKUP_PATH', folder_path)
             self.show_path(path_type)
-            self.banner.show(f"{path_type.title()} archive folder set.", 'success')
+            self.show_save_state()
 
         except Exception as e:
             messagebox.showerror("Error", f"Failed to set {path_type} backup path:\n{e}")
@@ -664,8 +686,9 @@ class AdminConsole:
             if conn is not None:
                 conn.close()
 
-    def save_machine_id(self):
-        """Save the Machine ID and give it to employees that have none."""
+    def save_settings(self):
+        """Save the Machine ID and both archive folders, and give the
+        Machine ID to employees that have none."""
         try:
             machine_id = self.machine_id_var.get().strip()
             if not machine_id:
@@ -673,9 +696,11 @@ class AdminConsole:
                 self.machine_id_entry.focus_set()
                 return
 
-            # Save to the settings file
             config.set('MACHINE_ID', machine_id)
+            config.set('PRIMARY_BACKUP_PATH', self.backup_paths['primary'])
+            config.set('SECONDARY_BACKUP_PATH', self.backup_paths['secondary'])
             self.machine_id = machine_id
+            self.show_save_state()
 
             conn = mysql.connector.connect(**self.db_config)
             cursor = conn.cursor()
@@ -690,24 +715,11 @@ class AdminConsole:
 
             self.set_title()
             self.load_records()
-            self.banner.show(f"Machine ID saved: {machine_id}", 'success')
+            self.banner.show("Settings saved.", 'success')
 
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to save Machine ID: {str(e)}")
-
-    def cleanup(self):
-        """Cleanup function called when closing the application"""
-        try:
-            # Save backup paths and machine ID to the settings file
-            if self.backup_paths.get('primary'):
-                config.set('PRIMARY_BACKUP_PATH', self.backup_paths['primary'])
-            if self.backup_paths.get('secondary'):
-                config.set('SECONDARY_BACKUP_PATH', self.backup_paths['secondary'])
-            if self.machine_id_var.get().strip():
-                config.set('MACHINE_ID', self.machine_id_var.get().strip())
-
-        except Exception as e:
-            print(f"Error during cleanup: {str(e)}")
+            messagebox.showerror("Error", f"Failed to save settings: {str(e)}")
+            self.show_save_state()
 
 
 def main():
