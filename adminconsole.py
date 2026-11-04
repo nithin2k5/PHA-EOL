@@ -686,6 +686,22 @@ class AdminConsole:
             if conn is not None:
                 conn.close()
 
+    def confirm_close(self):
+        """Offer to save unsaved machine settings. False keeps the console open."""
+        if not self.unsaved():
+            return True
+        answer = messagebox.askyesnocancel(
+            "Unsaved Changes",
+            "The Machine ID or archive folders have unsaved changes.\n\n"
+            "Save them before closing?",
+            parent=self.root)
+        if answer is None:
+            return False
+        if answer:
+            self.save_settings()
+            return not self.unsaved()  # stay open if saving failed
+        return True
+
     def save_settings(self):
         """Save the Machine ID and both archive folders, and give the
         Machine ID to employees that have none."""
@@ -725,6 +741,8 @@ class AdminConsole:
 def main():
     root = tk.Tk()
     app = AdminConsole(root)
+    root.protocol("WM_DELETE_WINDOW",
+                  lambda: app.confirm_close() and root.destroy())
     root.mainloop()
 
 

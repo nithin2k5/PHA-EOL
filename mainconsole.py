@@ -722,6 +722,8 @@ class MainConsole(tk.Tk):
         `on_closed` runs once that page has been torn down again, and
         `entry` is the rail entry to show as current while it is open.
         """
+        if not self.page_may_close():
+            return False
         self.close_page()
         self.placeholder.pack_forget()
 
@@ -763,6 +765,18 @@ class MainConsole(tk.Tk):
     def hide_nav_now(self):
         self.nav_hide_job = None
         self.set_nav(False)
+
+    def page_may_close(self):
+        """Ask the page on show whether it may close, for one holding
+        unsaved changes that the user may want to keep."""
+        confirm = getattr(self.page_app, 'confirm_close', None)
+        if confirm is None:
+            return True
+        try:
+            return bool(confirm())
+        except Exception as e:
+            print(f"Error asking the page to close: {e}")
+            return True
 
     def close_page(self):
         """Tear down the page on show, if there is one."""
@@ -892,6 +906,8 @@ class MainConsole(tk.Tk):
         self.open_page("Contact", ContactConsole, entry=self.btn_contact)
 
     def exit_click(self):
+        if not self.page_may_close():
+            return
         self.close_page()
         self.quit()
 
