@@ -1,11 +1,13 @@
 """
 vision_engine
 =============
-The camera checks, each in its own folder. Either camera can run either
-check, each with its own taught parts:
+The camera checks, each in its own folder. Either camera can run the object
+and stripe checks, each with its own taught parts; camera 1 also measures:
 
   part_inspection/  the object check: the right part is in the fixture
   stripes/          the stripe check: the painted stripes on the cable
+  measurement/      the measurement: the cable's A and B lengths, on camera 1
+                    (measured by the engine package)
 
 and what they share: opening cameras (camera.py), evening out the light
 (enhance.py), the pictures kept with each test (captures.py) and the camera

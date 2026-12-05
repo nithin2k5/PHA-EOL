@@ -24,8 +24,9 @@ import ui
 from plc_address import bit_address
 
 # Each camera checks the stripes on the cable, the part in the fixture, or
-# both, and both cameras' pictures are kept with each test. Without OpenCV
-# the console still runs, camera 2 shows OFF and no pictures are kept.
+# both, camera 1 can measure the cable's lengths too, and both cameras'
+# pictures are kept with each test. Without OpenCV the console still runs,
+# camera 2 shows OFF and no pictures are kept.
 try:
     import cv2
     import numpy as np
@@ -34,6 +35,11 @@ try:
     from vision_engine import VisionController, load_camera_config, load_vision_config
 except ImportError:
     camera = captures = stripe_check = None
+# The measurement is optional: without it the other checks still run
+try:
+    from vision_engine.measurement import measure_check
+except ImportError:
+    measure_check = None
 
 
 class SerializedModbusClient:
@@ -2018,13 +2024,15 @@ class EOLTesterGUI:
 
     def taught_checks(self, number, part_number):
         """The checks taught for a part on camera `number`, as (name, check)
-        pairs: its stripe check, then its object check, each only if the
-        part has one there."""
+        pairs: its stripe check, then its object check, then on camera 1 its
+        measurement, each only if the part has one there."""
         if not part_number:
             return []
         source = self.camera_source(number)
-        checks = (("STRIPES", stripe_check.for_camera(source)),
-                  ("OBJECT", VisionController(source)))
+        checks = [("STRIPES", stripe_check.for_camera(source)),
+                  ("OBJECT", VisionController(source))]
+        if number == 1 and measure_check is not None:
+            checks.append(("MEASURE", measure_check.for_camera("cam1")))
         return [(name, check) for name, check in checks if check.has_model(part_number)]
 
     def check_camera(self, number, checks, part_number):
@@ -2058,6 +2066,8 @@ class EOLTesterGUI:
                 found["no_cable"] = found["no_cable"] or result.no_cable
                 if result.seen:
                     found["seen"].append(result.seen)
+            elif name == "MEASURE" and result.seen:
+                found["seen"].append(result.seen)
             print(f"[{tag}] {part_number} {name}: {verdict} "
                   f"({(getattr(result, 'seen', '') or result.error or 'part found')})")
             if result.frame is not None:
@@ -2071,14 +2081,17 @@ class EOLTesterGUI:
             found["verdict"] = "PASS"
 
         # One picture for the camera, with what each check found drawn on it.
-        # A stripe check's frame is the camera's own; the object check's is
-        # evened out for matching, so it is used only when it is the one taken.
+        # The stripe check's and the measurement's frames are the camera's
+        # own; the object check's is evened out for matching, so it is used
+        # only when it is the one taken.
         if pictures:
-            pictures.sort(key=lambda p: p[0] != "STRIPES")
+            pictures.sort(key=lambda p: p[0] == "OBJECT")
             img = pictures[0][1].frame
             for name, result, verdict in pictures:
                 if name == "STRIPES":
                     img = self.with_stripe_regions(result, img)
+                elif name == "MEASURE":
+                    img = result.draw(img)
                 elif result.match_box:
                     x, y, w, h = result.match_box
                     box = np.array([[x, y], [x + w, y], [x + w, y + h], [x, y + h]],
@@ -2093,7 +2106,8 @@ class EOLTesterGUI:
         """Check the part on both cameras, before its PLC test starts.
 
         Each camera runs the checks taught for the part on it in Vision
-        Settings: its stripe check, its object check, or both. They run on a
+        Settings: its stripe check, its object check, and on camera 1 its
+        measurement of the cable's lengths, whichever it has. They run on a
         worker thread so the window keeps painting, and the verdicts show as
         soon as they are in. A part with nothing taught for a camera isn't
         checked on it: camera 1 then keeps the PLC's verdict, and camera 2
