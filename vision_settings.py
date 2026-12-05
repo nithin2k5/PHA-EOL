@@ -15,6 +15,7 @@ drawn in the shared palette from ui.py.
 """
 import os
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -99,17 +100,51 @@ def _probe_cameras(max_index: int = 6, skip: int = -1):
     if not _cv2_ok:
         return found
     from vision_engine import camera
+    log = ["Camera scan %s, OpenCV %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), cv2.__version__),
+           "Cameras Windows lists: %s" % (", ".join(_windows_cameras()) or "none")]
     for i in range(max_index):
         if i == skip:
+            log.append("camera %d: skipped, in use by this dialog" % i)
             continue
         try:
-            cam = camera.probe(i)
-        except Exception:
+            cam = camera.probe(i, log=log)
+        except Exception as e:
+            log.append("camera %d: failed - %s" % (i, e))
             cam = None
         if cam:
             cam["width"], cam["height"] = max(cam["sizes"], key=lambda s: s[0] * s[1])
             found.append(cam)
+    _write_scan_log(log)
     return found
+
+
+# Where each camera scan is described, so a camera that isn't found on a
+# machine can be looked into from what was tried there
+SCAN_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "camera_scan.log")
+
+
+def _windows_cameras():
+    """The names of the cameras Windows has connected now, or [] if it can't say."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-PnpDevice -PresentOnly -Class Camera,Image -ErrorAction SilentlyContinue"
+             " | ForEach-Object { $_.Status + ' ' + $_.FriendlyName }"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in out.stdout.splitlines() if line.strip()]
+
+
+def _write_scan_log(lines):
+    try:
+        os.makedirs(os.path.dirname(SCAN_LOG), exist_ok=True)
+        with open(SCAN_LOG, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
 
 
 def _cam_label(cam: dict) -> str:
@@ -3022,13 +3057,29 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         _fit_sizes()
         _on_res_change()
 
+    def _first_free(cams):
+        """The first of `cams` no other camera is set up on, else the first."""
+        from vision_engine import load_camera_config
+        mine = source or _camera_source()
+        taken = {load_camera_config(other)[0] for other in ("cam1", "cam2") if other != mine}
+        return next((c for c in cams if c["index"] not in taken), cams[0])
+
     def _on_device_change(*_a):
         idx = _selected_index()
         _stop_stream()
         preview.set_image(None)
         if idx < 0:
-            preview.set_placeholder("Camera disabled — vision will not run.")
-            status.config(text="Vision inspection needs a camera.", fg=WARN)
+            # Disabled picked: say so, and that cameras are there to choose
+            n = len(found["cams"])
+            if n:
+                preview.set_placeholder("Camera disabled — vision will not run.\n\n"
+                                        "%d camera(s) found: choose one in the Camera "
+                                        "list." % n)
+                status.config(text="%d camera(s) detected. Choose one in the Camera list, "
+                                   "then Save." % n, fg=WARN)
+            else:
+                preview.set_placeholder("No camera detected.\n\n"
+                                        "Check the USB connection and re-scan.")
             return
         w, h = [int(v) for v in res_var.get().split("x")]
         preview.set_placeholder("Opening camera %d…" % idx)
@@ -3084,20 +3135,29 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
                 for lab, c in zip(labels[1:], cams):
                     if c["index"] == cam["index"] and cam["enabled"]:
                         pick = lab
+                if pick == DISABLED and not cam["enabled"] and cams:
+                    # None set up yet: show a camera found, rather than leave
+                    # it hidden in the list; nothing is kept until Save
+                    pick = labels[1 + cams.index(_first_free(cams))]
                 dev_var.set(pick)
                 _set_btn_enabled(btn_rescan, True)
                 if not cams:
                     preview.set_placeholder("No camera detected.\n\n"
                                             "Check the USB connection and re-scan.")
-                    status.config(text="Nothing responded on indexes 0–5.", fg=NG_RED)
-                else:
-                    status.config(text="%d camera(s) detected." % len(cams), fg=TXT_DIM)
+                    status.config(text="Nothing responded on indexes 0–5. What was tried "
+                                       "is in logs/camera_scan.log.", fg=NG_RED)
                 if keep_saved:
+                    status.config(text="%d camera(s) detected. Re-scan to list every size "
+                                       "the camera set up offers." % len(cams), fg=TXT_DIM)
                     # The camera set up is still the one picked, and showing
-                    status.config(text=status.cget("text") + " Re-scan to list every "
-                                       "size the camera set up offers.")
-                else:
-                    _on_device_pick()
+                    return
+                _on_device_pick()
+                if cams and _selected_index() >= 0:
+                    status.config(
+                        text="%d camera(s) detected. Camera %d is shown%s." % (
+                            len(cams), _selected_index(),
+                            "" if cam["enabled"] else " — Save to use it"),
+                        fg=TXT_DIM)
 
             try:
                 win.after(0, _apply)

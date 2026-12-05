@@ -11,7 +11,8 @@ opened on the first acquire and released when the last reference goes away.
 Cameras are opened through Media Foundation, as the Windows Camera app opens
 them: on the same camera it delivers twice DirectShow's frame rate at 1280x720,
 so a moving part blurs less. DirectShow is kept for a device Media Foundation
-can't open.
+can't open, or opens but gets no picture from: some USB cameras open under
+Media Foundation and never deliver a frame.
 
 A camera with picture controls saved (camera 2, see config.py) has them set
 on the device as it opens, and Camera Configuration changes them on the live
@@ -40,14 +41,31 @@ SIZES = [(320, 240), (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 96
          (1600, 1200), (1920, 1080), (2560, 1440), (3840, 2160)]
 
 
-def open_capture(index: int, width: int = 0, height: int = 0):
-    """An opened cv2.VideoCapture for `index`, asked for this frame size, or
-    None if no backend opens the device."""
-    for api in _BACKENDS:
+# Reads tried for a device's first frame: a camera may give none for its
+# first few while it starts up
+_FIRST_FRAME_TRIES = 20
+_BACKEND_NAMES = {cv2.CAP_MSMF: "Media Foundation", cv2.CAP_DSHOW: "DirectShow"}
+
+
+def _first_frame(cap):
+    for _ in range(_FIRST_FRAME_TRIES):
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            return frame
+        time.sleep(0.05)
+    return None
+
+
+def _open(index: int, api: int, width: int = 0, height: int = 0):
+    """(capture, first frame) for `index` through backend `api`, asked for this
+    frame size before its first frame (see probe()); (None, None) if the device
+    won't open or gives no picture that way. Never raises."""
+    cap = None
+    try:
         cap = cv2.VideoCapture(index, api)
         if not cap.isOpened():
             cap.release()
-            continue
+            return None, None
         if api == cv2.CAP_DSHOW:
             # DirectShow sends uncompressed frames unless told otherwise, and
             # many cameras send only small ones uncompressed over USB
@@ -55,8 +73,39 @@ def open_capture(index: int, width: int = 0, height: int = 0):
         if width and height:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        return cap
-    return None
+        frame = _first_frame(cap)
+    except cv2.error:
+        frame = None
+    if frame is None:
+        if cap is not None:
+            cap.release()
+        return None, None
+    return cap, frame
+
+
+def _open_any(index: int, width: int = 0, height: int = 0, log=None):
+    """(capture, first frame, backend) through the first backend that gets a
+    picture from the device, or (None, None, None)."""
+    for api in _BACKENDS:
+        name = _BACKEND_NAMES.get(api, str(api))
+        start = time.time()
+        cap, frame = _open(index, api, width, height)
+        if cap is not None:
+            if log is not None:
+                log.append("camera %d: %s gives %dx%d frames (%.1f s)"
+                           % (index, name, frame.shape[1], frame.shape[0], time.time() - start))
+            return cap, frame, api
+        if log is not None:
+            log.append("camera %d: %s gets no picture from it (%.1f s)"
+                       % (index, name, time.time() - start))
+    return None, None, None
+
+
+def open_capture(index: int, width: int = 0, height: int = 0, log=None):
+    """An opened cv2.VideoCapture for `index` that has delivered a frame,
+    asked for this frame size, or None if no backend gets a picture from the
+    device. `log`, a list, gets a line for each backend tried."""
+    return _open_any(index, width, height, log)[0]
 
 
 # The camera properties behind each picture control (see config.py)
@@ -97,39 +146,70 @@ def read_controls(cap) -> dict:
     return seen
 
 
-def probe(index: int) -> Optional[dict]:
-    """What a camera delivers: {"index", "sizes"}, the SIZES it gives frames
-    at, smallest first. None if it gives no frame at all.
+def _try_size(cap, w: int, h: int) -> str:
+    """Ask a running capture for w x h: "ok" if its frames then come at that
+    size, "refused" if it keeps another size, "failed" if it took the size but
+    gave no frame at it, or raised. Never raises."""
+    try:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        if (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) != (w, h):
+            return "refused"
+        for _ in range(3):      # a frame or two at the old size may still be queued
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.shape[1::-1] == (w, h):
+                return "ok"
+    except cv2.error:
+        pass
+    return "failed"
+
+
+def probe(index: int, log=None) -> Optional[dict]:
+    """What a camera delivers: {"index", "sizes"}, the frame sizes it gives,
+    smallest first: those of SIZES it takes, and the size it opens at even
+    when that is none of them. None if it gives no frame at all. `log`, a
+    list, gets a line for each thing tried.
 
     A camera asked for a size it lacks keeps its old one, and in Media
-    Foundation a capture left that way fails on the next size change. So
-    after each size refused the device is opened afresh.
+    Foundation a capture left that way fails on the next size change, so
+    after each size refused the device is opened afresh. A Media Foundation
+    capture asked for a larger size than its frames so far can also take it
+    and then raise an error reading; that size is then tried on the device
+    opened afresh, asked for it before its first frame.
     """
-    cap = open_capture(index)
+    cap, frame, api = _open_any(index, log=log)
     if cap is None:
         return None
-    sizes = []
+    # Its own size counts, so a camera with none of SIZES is still found
+    sizes = [(frame.shape[1], frame.shape[0])]
     try:
-        ok, _ = cap.read()
-        if not ok:
-            return None
         for w, h in SIZES:
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-            if (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                    int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (w, h):
-                ok, frame = cap.read()
-                if ok and frame.shape[1::-1] == (w, h):
+            if (w, h) in sizes:
+                continue
+            outcome = _try_size(cap, w, h)
+            if outcome == "ok":
+                sizes.append((w, h))
+                continue
+            cap.release()
+            cap = None
+            if outcome == "failed":
+                cap, frame = _open(index, api, w, h)
+                if cap is not None and frame.shape[1::-1] == (w, h):
                     sizes.append((w, h))
-            else:
-                cap.release()
-                cap = open_capture(index)
-                if cap is None:
-                    break
+                    continue
+                if cap is not None:
+                    cap.release()
+            cap, frame = _open(index, api)
+            if cap is None:
+                break
     finally:
         if cap is not None:
             cap.release()
-    return {"index": index, "sizes": sizes} if sizes else None
+    sizes.sort(key=lambda s: s[0] * s[1])
+    if log is not None:
+        log.append("camera %d: sizes %s" % (index, ", ".join("%dx%d" % s for s in sizes)))
+    return {"index": index, "sizes": sizes}
 
 
 class CameraStream:

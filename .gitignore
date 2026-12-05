@@ -10,6 +10,9 @@ archive/
 # Operator actions written when the database is unreachable - local to each machine
 logs/operator_actions.log
 
+# What each camera scan tried - local to each machine
+logs/camera_scan.log
+
 # Camera pictures kept with each test - local to each machine
 vision_captures/
 
