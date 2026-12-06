@@ -200,7 +200,17 @@ class _PnoField:
     to know which one is live underneath.
     """
 
-    def __init__(self, parent, master_parts, font_size=15):
+    def __init__(self, parent, master_parts, font_size=15, loading=False):
+        """`loading`: the master is still being fetched (see load_in_background);
+        until then the field is a greyed, empty entry, and get() gives what
+        set() was given."""
+        self._parent, self._font_size = parent, font_size
+        self._binds, self._pack_kw = [], None
+        self._locked, self._pending = False, None
+        self._loading = loading
+        self._build(master_parts)
+
+    def _build(self, master_parts):
         self._by_label = {}
         self.is_master_backed = bool(master_parts)
         if master_parts:
@@ -209,23 +219,78 @@ class _PnoField:
                 label = _part_choice_label(pno, pname)
                 self._by_label[label] = pno
                 labels.append(label)
-            self.widget = ttk.Combobox(parent, state="readonly", values=labels,
-                                       font=(MONO, font_size))
+            self.widget = ttk.Combobox(self._parent, state="readonly", values=labels,
+                                       font=(MONO, self._font_size))
         else:
-            self.widget = tk.Entry(parent, bg=FIELD, fg=TXT,
-                                   font=(MONO, font_size),
+            self.widget = tk.Entry(self._parent, bg=FIELD, fg=TXT,
+                                   font=(MONO, self._font_size),
                                    insertbackground=TXT, relief="flat",
                                    highlightthickness=1, highlightbackground=LINE,
-                                   highlightcolor=ACCENT)
+                                   highlightcolor=ACCENT, disabledbackground=FIELD,
+                                   disabledforeground=TXT_DIM)
+            if self._loading:
+                self.widget.config(state="disabled")
+
+    def load_in_background(self, win, on_done=None):
+        """Fetch the model master off the UI thread (it can take as long as the
+        database's connect timeout), then become the field it calls for.
+        `on_done(master_parts)` runs on the UI thread afterwards."""
+        result = {}
+        worker = threading.Thread(
+            target=lambda: result.update(parts=_fetch_master_parts()), daemon=True)
+        worker.start()
+
+        def _wait():
+            try:
+                if not win.winfo_exists():
+                    return
+                if worker.is_alive():
+                    win.after(50, _wait)
+                    return
+            except tk.TclError:
+                return      # the dialog has closed
+            self._loaded(result.get("parts"))
+            if on_done is not None:
+                on_done(result.get("parts"))
+
+        _wait()
+
+    def _loaded(self, master_parts):
+        old = self.widget
+        try:
+            had_focus = old.focus_get() is old
+        except (KeyError, tk.TclError):
+            had_focus = False
+        self._loading = False
+        self._build(master_parts)
+        if self._pack_kw is not None:
+            self.widget.pack(before=old, **self._pack_kw)
+        old.destroy()
+        for sequence, func in self._binds:
+            self._bind_widget(sequence, func)
+        if self._pending is not None:
+            self.set(self._pending)
+        if self._locked:
+            self.lock()
+        elif had_focus:
+            self.widget.focus_set()
 
     def get(self) -> str:
+        if self._loading:
+            return self._pending or ""
         raw = self.widget.get().strip()
         if raw in self._by_label:
             return self._by_label[raw]
         return raw.upper()
 
     def set(self, pno):
-        if self.is_master_backed:
+        self._pending = pno
+        if self._loading:
+            self.widget.config(state="normal")
+            self.widget.delete(0, "end")
+            self.widget.insert(0, pno)
+            self.widget.config(state="disabled")
+        elif self.is_master_backed:
             label = next((l for l, p in self._by_label.items() if p == pno), pno)
             self.widget.set(label)
         else:
@@ -233,6 +298,9 @@ class _PnoField:
             self.widget.insert(0, pno)
 
     def lock(self):
+        self._locked = True
+        if self._loading:
+            return
         if self.is_master_backed:
             self.widget.config(state="disabled")
         else:
@@ -242,9 +310,14 @@ class _PnoField:
         self.widget.focus_set()
 
     def pack(self, **kw):
+        self._pack_kw = kw
         self.widget.pack(**kw)
 
     def bind(self, sequence, func):
+        self._binds.append((sequence, func))
+        self._bind_widget(sequence, func)
+
+    def _bind_widget(self, sequence, func):
         self.widget.bind(sequence, func)
         # A readonly combobox never emits KeyRelease from a pick — it emits
         # its own selection event — so route both through the same handler.
@@ -384,6 +457,7 @@ class RoiView(tk.Canvas):
         self._editable = editable
         self._image = None          # BGR ndarray
         self._shown = None          # what is drawn: _image, enhanced or not
+        self._pic = None            # _shown scaled for the view (see _draw_picture)
         self._enhanced = enhanced
         self._roi = None            # {"x","y","width","height"} in image coords
         self._view = None           # (scale, ox, oy, dw, dh)
@@ -429,6 +503,7 @@ class RoiView(tk.Canvas):
         prev_shape = None if self._image is None else self._image.shape[:2]
         self._image = img
         self._shown = enhance(img) if img is not None and self._enhanced else img
+        self._pic = None
         if img is not None:
             if not keep_roi:
                 self._roi = None
@@ -621,12 +696,7 @@ class RoiView(tk.Canvas):
             return
 
         s, ox, oy, dw, dh = self._view
-        shown = self._dimmed()
-        if self._zoom <= 1.0:
-            self._photo, _ = _to_photo(shown, dw, dh)
-            self.create_image(ox, oy, image=self._photo, anchor="nw")
-        else:
-            self._draw_visible(shown, s, ox, oy, cw, ch)
+        self._draw_picture(s, ox, oy, dw, dh, cw, ch)
         self.create_rectangle(ox, oy, ox + dw, oy + dh, outline=LINE)
 
         for shape in self._outlines:
@@ -664,42 +734,87 @@ class RoiView(tk.Canvas):
     # How bright the picture stays outside the ROI being drawn
     DIM = 0.45
 
-    def _dimmed(self):
-        """The picture as drawn: outside the ROI darkened evenly, so the ROI
-        reads at a glance while every pixel stays as the camera saw it."""
-        img = self._shown
-        if not self._roi:
-            return img
-        ih, iw = img.shape[:2]
-        x0 = min(max(int(self._roi["x"]), 0), iw)
-        y0 = min(max(int(self._roi["y"]), 0), ih)
-        x1 = min(max(int(self._roi["x"] + self._roi["width"]), 0), iw)
-        y1 = min(max(int(self._roi["y"] + self._roi["height"]), 0), ih)
-        out = (img * self.DIM).astype(img.dtype)
-        out[y0:y1, x0:x1] = img[y0:y1, x0:x1]
-        return out
+    def _draw_picture(self, s, ox, oy, dw, dh, cw, ch):
+        """Draw the picture, outside the ROI darkened evenly so the ROI reads at
+        a glance while every pixel stays as the camera saw it.
 
-    def _draw_visible(self, img, s, ox, oy, cw, ch):
-        """Draw just the part of the image the zoomed view shows.
-
-        Scaling the whole frame at 16x would build an image hundreds of
-        megapixels big on every redraw.
+        A picture drawn once, such as a live view's frame, is darkened and
+        scaled in one go. Drawn again in the same view, as on every mouse move
+        of a drag, it is drawn from the scaled picture kept, bright and
+        darkened, and only the bright patch inside the ROI is built anew.
         """
-        ih, iw = self._image.shape[:2]
-        x0 = max(0, int(-ox / s))
-        y0 = max(0, int(-oy / s))
-        x1 = min(iw, int((cw - ox) / s) + 2)
-        y1 = min(ih, int((ch - oy) / s) + 2)
-        if x1 <= x0 or y1 <= y0:
+        img = self._shown
+        key = (s, ox, oy, dw, dh, cw, ch, self._zoom <= 1.0)
+        pic = self._pic
+        fresh = pic is None or pic["img"] is not img or pic["key"] != key
+        if fresh:
+            pic = self._pic = self._view_patch(img, s, ox, oy, dw, dh, cw, ch, key)
+        if pic is None:
             return
+        # The ROI, cut to the part of the picture drawn, in that part's pixels
+        if self._roi:
+            x0, y0, x1, y1 = pic["region"]
+            roi = (min(max(int(self._roi["x"]), x0), x1) - x0,
+                   min(max(int(self._roi["y"]), y0), y1) - y0,
+                   min(max(int(self._roi["x"] + self._roi["width"]), x0), x1) - x0,
+                   min(max(int(self._roi["y"] + self._roi["height"]), y0), y1) - y0)
+        if fresh:
+            rgb = pic["rgb"]
+            if self._roi:
+                rx0, ry0, rx1, ry1 = roi
+                out = (rgb * self.DIM).astype(rgb.dtype)
+                out[ry0:ry1, rx0:rx1] = rgb[ry0:ry1, rx0:rx1]
+                rgb = out
+            self._photo = ImageTk.PhotoImage(
+                Image.fromarray(rgb).resize(pic["size"], pic["resample"]))
+            self.create_image(*pic["at"], image=self._photo, anchor="nw")
+            return
+        if pic["bright"] is None:
+            pic["bright"] = Image.fromarray(pic["rgb"]).resize(pic["size"], pic["resample"])
+        if not self._roi:
+            if pic["bright_photo"] is None:
+                pic["bright_photo"] = ImageTk.PhotoImage(pic["bright"])
+            self.create_image(*pic["at"], image=pic["bright_photo"], anchor="nw")
+            return
+        if pic["dim_photo"] is None:
+            pic["dim_photo"] = ImageTk.PhotoImage(Image.fromarray(
+                (np.asarray(pic["bright"]) * self.DIM).astype(np.uint8)))
+        self.create_image(*pic["at"], image=pic["dim_photo"], anchor="nw")
+        fx, fy = pic["size"][0] / pic["rgb"].shape[1], pic["size"][1] / pic["rgb"].shape[0]
+        box = (round(roi[0] * fx), round(roi[1] * fy), round(roi[2] * fx), round(roi[3] * fy))
+        if box[2] > box[0] and box[3] > box[1]:
+            self._photo = ImageTk.PhotoImage(pic["bright"].crop(box))
+            self.create_image(pic["at"][0] + box[0], pic["at"][1] + box[1],
+                              image=self._photo, anchor="nw")
+
+    @staticmethod
+    def _view_patch(img, s, ox, oy, dw, dh, cw, ch, key):
+        """The part of `img` the view shows, and how it is scaled: all of it
+        fitted into (dw, dh), or when zoomed in just the part in view --
+        scaling the whole frame at 16x would build an image hundreds of
+        megapixels big."""
+        ih, iw = img.shape[:2]
+        if key[-1]:                             # not zoomed in
+            x0, y0, x1, y1 = 0, 0, iw, ih
+            fit = min(dw / iw, dh / ih)
+            w, h = max(1, int(iw * fit)), max(1, int(ih * fit))
+            at = (ox, oy)
+            resample = Image.Resampling.BILINEAR
+        else:
+            x0, y0 = max(0, int(-ox / s)), max(0, int(-oy / s))
+            x1, y1 = min(iw, int((cw - ox) / s) + 2), min(ih, int((ch - oy) / s) + 2)
+            if x1 <= x0 or y1 <= y0:
+                return None
+            w, h = max(1, round((x1 - x0) * s)), max(1, round((y1 - y0) * s))
+            at = (ox + x0 * s, oy + y0 * s)
+            # Close in, show the real pixels rather than a blur, so a stripe's
+            # edge is where the camera saw it
+            resample = Image.Resampling.NEAREST if s >= 2 else Image.Resampling.BILINEAR
         patch = img[y0:y1, x0:x1]
         rgb = cv2.cvtColor(patch, cv2.COLOR_GRAY2RGB if patch.ndim == 2 else cv2.COLOR_BGR2RGB)
-        w, h = max(1, round((x1 - x0) * s)), max(1, round((y1 - y0) * s))
-        # Close in, show the real pixels rather than a blur, so a stripe's
-        # edge is where the camera saw it
-        resample = Image.Resampling.NEAREST if s >= 2 else Image.Resampling.BILINEAR
-        self._photo = ImageTk.PhotoImage(Image.fromarray(rgb).resize((w, h), resample))
-        self.create_image(ox + x0 * s, oy + y0 * s, image=self._photo, anchor="nw")
+        return {"img": img, "key": key, "at": at, "region": (x0, y0, x1, y1), "rgb": rgb,
+                "size": (w, h), "resample": resample,
+                "bright": None, "bright_photo": None, "dim_photo": None}
 
     def _draw_marker(self):
         s, ox, oy, dw, dh = self._view
@@ -4209,6 +4324,7 @@ class _FrameSource:
         self.cam, self.cam_name, self.on_frame, self.n = cam, cam_name, on_frame, frames
         self.alive = True
         self.live = False
+        self.capturing = False
         self.stream = None
         self.btn_capture = _btn(bar, "Capture Frame", BTN_SUCCESS, icon="camera",
                                 command=self.capture)
@@ -4251,19 +4367,41 @@ class _FrameSource:
         self.on_frame(frames, label)
 
     def capture(self):
-        if self.stream is None:
+        """Take the frames on a worker thread: a camera just opened waits for
+        its exposure to settle first, and the live view keeps running meanwhile."""
+        if self.stream is None or self.capturing:
             return
+        self.capturing = True
+        stream, result = self.stream, {}
+        worker = threading.Thread(
+            target=lambda: result.update(frames=self._capture_frames(stream, self.n)),
+            daemon=True)
+        worker.start()
         self.win.config(cursor="watch")
-        self.win.update_idletasks()
-        try:
-            frames = self._capture_frames(self.stream, self.n)
-        finally:
+        self.btn_capture.configure(text="Capturing…")
+        for b in (self.btn_capture, self.btn_live, self.btn_import):
+            _set_btn_enabled(b, False)
+
+        def _wait():
+            if not self.alive:
+                return
+            if worker.is_alive():
+                self.win.after(30, _wait)
+                return
+            self.capturing = False
             self.win.config(cursor="")
-        if not frames:
-            messagebox.showwarning("Capture", "No frame from %s yet." % self.cam_name,
-                                   parent=self.win)
-            return
-        self._use(frames, "camera %d" % self.cam["index"])
+            self.btn_capture.configure(text="Capture Frame")
+            _set_btn_enabled(self.btn_capture, True)
+            _set_btn_enabled(self.btn_import, True)
+            self.set_live(self.live)
+            frames = result.get("frames")
+            if not frames:
+                messagebox.showwarning("Capture", "No frame from %s yet." % self.cam_name,
+                                       parent=self.win)
+                return
+            self._use(frames, "camera %d" % self.cam["index"])
+
+        _wait()
 
     def import_image(self):
         path = filedialog.askopenfilename(
@@ -4567,19 +4705,27 @@ def _open_measure_teach(parent, check, part_number=None):
     rail = rail_scroll.body
 
     s1, b1 = _step(rail, 1, "Part number")
-    master_parts = _fetch_master_parts()
-    ent_pno = _PnoField(s1, master_parts)
+    # The model master is fetched while the dialog is already open (see the end)
+    ent_pno = _PnoField(s1, None, loading=True)
     ent_pno.pack(fill="x", ipady=5)
     pno_note = _rail_note(s1, "")
-    if master_parts is None:
-        _rail_note(s1, "Could not reach the model master — a typed value won't be "
-                       "checked against it.", WARN)
+    master_note = _rail_note(s1, "Loading part numbers from the model master…")
     if reteach:
         ent_pno.set(part_number)
         ent_pno.lock()
         pno_note.config(text="Saving replaces this part's measurement.", fg=WARN)
     else:
         ent_pno.focus_set()
+
+    def _master_loaded(master_parts):
+        if not alive["v"]:
+            return
+        if master_parts is None:
+            master_note.config(text="Could not reach the model master — a typed value "
+                                    "won't be checked against it.", fg=WARN)
+        else:
+            master_note.pack_forget()
+        _refresh()
 
     s2, b2 = _step(rail, 2, "Good part")
     _rail_note(s2, "Put a good part in the fixture and capture it, or import a photo "
@@ -4843,6 +4989,7 @@ def _open_measure_teach(parent, check, part_number=None):
     win.protocol("WM_DELETE_WINDOW", _close)
     win.bind("<Escape>", lambda e: _close())
     _refresh()
+    ent_pno.load_in_background(win, _master_loaded)
     parent.wait_window(win)
     return out["saved"]
 

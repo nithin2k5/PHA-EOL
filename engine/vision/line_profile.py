@@ -73,23 +73,23 @@ def _dark_widths(strip: np.ndarray) -> np.ndarray:
 
     Uses twice the smaller half-width: a shadow or dark gap on one side does not make the cable look thick.
     """
-    c = strip.shape[0] // 2
-    out = np.full(strip.shape[1], np.nan)
-    for u in range(strip.shape[1]):
-        col = strip[:, u]
-        mid = float(np.median(col[c - 1:c + 2]))
-        bg = float(np.percentile(col, 85))
-        if bg - mid < 25:
-            continue
-        dark = col < 0.5 * (mid + bg)
-        lo = hi = c
-        while lo > 0 and dark[lo - 1]:
-            lo -= 1
-        while hi < len(col) - 1 and dark[hi + 1]:
-            hi += 1
-        if lo > 0 and hi < len(col) - 1:
-            out[u] = 2 * min(c - lo, hi - c) + 1
-    return out
+    rows = strip.shape[0]
+    c = rows // 2
+    # Sums in float64, compared in the strip's own type, as one column at a time with Python floats would
+    mid = np.median(strip[c - 1:c + 2], axis=0).astype(np.float64)
+    bg = np.percentile(strip, 85, axis=0).astype(np.float64)
+    thr = 0.5 * (mid + bg)
+    dark = strip < (thr.astype(strip.dtype) if np.issubdtype(strip.dtype, np.floating) else thr)
+    up, down = _run_from_centre(dark, c)
+    ok = (bg - mid >= 25) & (up < c) & (down < rows - 1 - c)
+    return np.where(ok, 2 * np.minimum(up, down) + 1, np.nan)
+
+
+def _run_from_centre(mask: np.ndarray, c: int) -> tuple[np.ndarray, np.ndarray]:
+    """Per column, how many rows in a row are True going up from row c (not counting it) and going down."""
+    up = np.cumprod(mask[c - 1::-1], axis=0).sum(axis=0) if c > 0 else np.zeros(mask.shape[1], int)
+    down = np.cumprod(mask[c + 1:], axis=0).sum(axis=0)
+    return up, down
 
 
 def _object_widths(strip: np.ndarray) -> np.ndarray:
@@ -105,20 +105,11 @@ def _object_widths(strip: np.ndarray) -> np.ndarray:
     m = max(2, rows // 6)
     d_top = np.linalg.norm(strip - np.median(strip[:m], axis=0)[None], axis=2)
     d_bot = np.linalg.norm(strip - np.median(strip[-m:], axis=0)[None], axis=2)
-    out = np.full(strip.shape[1], np.nan)
-    for u in range(strip.shape[1]):
-        top, bot = d_top[c, u], d_bot[c, u]
-        if top < OBJECT_DIFF or bot < OBJECT_DIFF:
-            out[u] = 0.0
-            continue
-        a = c
-        while a > 0 and d_top[a - 1, u] > 0.5 * top:
-            a -= 1
-        b = c
-        while b < rows - 1 and d_bot[b + 1, u] > 0.5 * bot:
-            b += 1
-        if a > 0 and b < rows - 1:
-            out[u] = 2 * min(c - a, b - c) + 1
+    top, bot = d_top[c], d_bot[c]
+    up = _run_from_centre(d_top > 0.5 * top, c)[0]
+    down = _run_from_centre(d_bot > 0.5 * bot, c)[1]
+    out = np.where((up < c) & (down < rows - 1 - c), 2 * np.minimum(up, down) + 1, np.nan)
+    out[(top < OBJECT_DIFF) | (bot < OBJECT_DIFF)] = 0.0
     return out
 
 
@@ -264,31 +255,35 @@ def _track(gray: np.ndarray, p0: np.ndarray, d: np.ndarray, length: float
     line_v = best_v0 + (best_v1 - best_v0) * np.arange(cols) / max(cols - 1, 1)
 
     # 2. Centre on the conduit: middle of the dark run near the line, where the cable is clearly dark.
-    us, mids, ws = [], [], []
+    #    Every second column at once: a window of k rows about the line, cut off at the strip's edges.
     r = 6
-    for u in range(0, cols, 2):
-        c = int(round(line_v[u]))
-        lo, hi = max(c - k // 2, 0), min(c + k // 2 + 1, rows)
-        col = strip[lo:hi, u]
-        cc = c - lo
-        win = col[max(cc - r, 0):cc + r + 1]
-        if len(win) < 3:
-            continue
-        j = max(cc - r, 0) + int(np.argmin(win))
-        dark_val, bg = col[j], float(np.percentile(col, 80))
-        if bg - dark_val < 50:
-            continue                 # weak contrast (dark surroundings): unreliable
-        thr = 0.5 * (dark_val + bg)
-        a = b = j
-        while a > 0 and col[a - 1] < thr:
-            a -= 1
-        while b < len(col) - 1 and col[b + 1] < thr:
-            b += 1
-        if a == 0 or b == len(col) - 1 or b - a + 1 > k // 2:
-            continue                 # touches the window or too wide: not the conduit
-        us.append(u)
-        mids.append(lo + 0.5 * (a + b))
-        ws.append(b - a + 1)
+    us = np.arange(0, cols, 2)
+    c = np.rint(line_v[us]).astype(np.int64)
+    lo = np.maximum(c - k // 2, 0)
+    hi = np.minimum(c + k // 2 + 1, rows)
+    # The darkest pixel within r of the line (the first of equals, as argmin gives)
+    near = c[None, :] + np.arange(-r, r + 1)[:, None]
+    inside = (near >= lo) & (near < hi)
+    vals = np.where(inside, strip[np.clip(near, 0, rows - 1), us], np.inf)
+    j = near[np.argmin(vals, axis=0), np.arange(len(us))]
+    dark_val = strip[j, us]
+    # The window's 80th percentile, taken together for the windows of the same height
+    bg = np.empty(len(us), dtype=np.result_type(strip.dtype, np.float32))
+    for n in np.unique(hi - lo):
+        sel = np.nonzero(hi - lo == n)[0]
+        bg[sel] = np.percentile(strip[lo[sel][None, :] + np.arange(n)[:, None], us[sel]], 80, axis=0)
+    thr = 0.5 * (dark_val + bg)
+    # The dark run through that pixel, kept inside the window
+    reach = max(int((j - lo).max()), int((hi - 1 - j).max()), 0) + 1
+    steps = np.arange(1, reach)[:, None]
+    above, below = j - steps, j + steps
+    up = np.cumprod((above >= lo) & (strip[np.clip(above, 0, rows - 1), us] < thr), axis=0).sum(axis=0)
+    down = np.cumprod((below < hi) & (strip[np.clip(below, 0, rows - 1), us] < thr), axis=0).sum(axis=0)
+    a, b = j - up, j + down
+    keep = (inside.sum(axis=0) >= 3) & (bg - dark_val >= 50)     # weak contrast (dark surroundings): unreliable
+    keep &= (a > lo) & (b < hi - 1) & (b - a + 1 <= k // 2)      # touches the window or too wide: not the conduit
+    us, ws = us[keep], (b - a + 1)[keep]
+    mids = (lo + 0.5 * ((a - lo) + (b - lo)))[keep]
     typical = None
     if len(us) >= 20:
         # Keep only samples whose width matches the typical conduit width, then one straight fit: it
