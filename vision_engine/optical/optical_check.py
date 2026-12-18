@@ -65,7 +65,7 @@ _ENGINE_LOCK = threading.RLock()
 _ANGLE = {"left": 0.0, "top": 90.0, "right": 180.0, "bottom": 270.0}
 
 # Calibration methods: a box spanning a known length, or the ruler's marks
-METHODS = ("length", "ruler")
+METHODS = ("length", "ruler", "points")
 
 # A calibration from a length shorter than this, in pixels, is too coarse
 MIN_SCALE_PX = 50
@@ -228,25 +228,35 @@ def average_frames(frames) -> np.ndarray:
     return cv2.convertScaleAbs(acc, alpha=1.0 / len(frames))
 
 
-def compute_scale(frame: np.ndarray, box: dict, method: str, value_mm: float) -> dict:
-    """The calibration from a box drawn along the ruler in `frame`.
+def compute_scale(frame: np.ndarray, box: Optional[dict], method: str, value_mm: float,
+                  points=None) -> dict:
+    """The calibration from a box drawn along the ruler in `frame`, or from
+    two points clicked on it.
 
     `method` "length": the box's long side spans `value_mm`. "ruler": the
     ruler's marks along the box are `value_mm` apart and are found in the
-    picture. Returns {"mm_per_px", "length_px", "ticks", "residual_px",
-    "points"}; raises ValueError when no scale can be had from it.
+    picture. "points": the two `points` ((x, y) each, in any direction) are
+    `value_mm` apart, such as two holes of the fixture. Returns {"mm_per_px",
+    "length_px", "ticks", "residual_px", "points"}; raises ValueError when no
+    scale can be had from it.
     """
     if method not in METHODS:
         raise ValueError("Choose how to calibrate.")
     if value_mm is None or value_mm <= 0:
         raise ValueError("The length must be more than 0 mm.")
-    p1, p2 = box_line(box)
+    if method == "points":
+        if points is None or len(points) != 2:
+            raise ValueError("Click the two points.")
+        p1, p2 = (tuple(map(float, p)) for p in points)
+    else:
+        p1, p2 = box_line(box)
     length_px = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
     if length_px < MIN_SCALE_PX:
-        raise ValueError("The box is only %d pixels long. Draw it along a longer stretch of "
-                         "the ruler, at least %d pixels." % (length_px, MIN_SCALE_PX))
+        raise ValueError("The %s only %d pixels long. Use a longer stretch, at least %d pixels."
+                         % ("points are" if method == "points" else "box is", length_px,
+                            MIN_SCALE_PX))
     try:
-        if method == "length":
+        if method in ("length", "points"):
             mm_per_px, _ = scale_from_points(p1, p2, value_mm)
             return {"mm_per_px": mm_per_px, "length_px": length_px, "ticks": None,
                     "residual_px": None, "points": [list(p1), list(p2)]}
@@ -283,17 +293,20 @@ class OpticalCheck:
             return None
         return scale if scale.get("mm_per_px") and scale.get("calibration") else None
 
-    def save_scale(self, frame: np.ndarray, box: dict, method: str, value_mm: float) -> dict:
-        """Calibrate from a box drawn along the ruler in `frame` (see
-        compute_scale) and save it."""
-        found = compute_scale(frame, box, method, value_mm)
+    def save_scale(self, frame: np.ndarray, box: Optional[dict], method: str, value_mm: float,
+                   points=None) -> dict:
+        """Calibrate from a box drawn along the ruler in `frame`, or from two
+        points clicked on it (see compute_scale), and save it."""
+        found = compute_scale(frame, box, method, value_mm, points)
         h, w = frame.shape[:2]
-        cal = with_scale(CalibrationData(), method="two_point" if method == "length" else "ruler",
+        cal = with_scale(CalibrationData(), method="ruler" if method == "ruler" else "two_point",
                          mm_per_pixel=found["mm_per_px"], image_size=(w, h),
                          reference_mm=value_mm, reference_px=found["length_px"],
                          points=found["points"])
         scale = {"calibration": cal.to_dict(), "mm_per_px": found["mm_per_px"],
-                 "frame_size": [w, h], "box": {k: int(box[k]) for k in ("x", "y", "width", "height")},
+                 "frame_size": [w, h],
+                 "box": {k: int(box[k]) for k in ("x", "y", "width", "height")} if box else None,
+                 "points": found["points"],
                  "method": method, "value_mm": value_mm, "length_px": found["length_px"],
                  "ticks": found["ticks"], "residual_px": found["residual_px"],
                  "created": cal.created_at}

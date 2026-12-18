@@ -494,6 +494,11 @@ class RoiView(tk.Canvas):
         self._zoom = 1.0
         self._centre = None
         self._pan = None
+        # Two-point mode (set_points_mode): up to two points in image
+        # coordinates are clicked and dragged instead of a box
+        self._points_mode = False
+        self._points = []
+        self._on_points = None
 
         self.bind("<Configure>", lambda e: self._redraw())
         self.bind("<ButtonPress-1>", self._on_press)
@@ -628,6 +633,66 @@ class RoiView(tk.Canvas):
         self._frames = [(dict(r), c, t) for r, c, t in (frames or []) if r]
         self._redraw()
 
+    def set_points_mode(self, on, on_points=None):
+        """Click two points instead of drawing a box. `on_points(points,
+        final)` hears of each change, with the points as (x, y) in image
+        coordinates."""
+        self._points_mode = bool(on)
+        self._on_points = on_points
+        self._drag = None
+        self._redraw()
+
+    def get_points(self):
+        return [tuple(p) for p in self._points]
+
+    def set_points(self, points, notify=True):
+        self._points = [tuple(map(float, p)) for p in (points or [])][:2]
+        self._redraw()
+        if notify and self._on_points:
+            self._on_points(self.get_points(), True)
+
+    def _to_image_f(self, sx, sy):
+        """_to_image, to a tenth of a pixel: a point is placed zoomed in."""
+        s, ox, oy, _, _ = self._view
+        ih, iw = self._image.shape[:2]
+        return (round(min(max((sx - ox) / s, 0), iw - 1), 1),
+                round(min(max((sy - oy) / s, 0), ih - 1), 1))
+
+    def _point_at(self, sx, sy):
+        """Index of the point under (sx, sy) on screen, or None."""
+        for i, (px, py) in enumerate(self._points):
+            qx, qy = self._to_screen(px, py)
+            if abs(sx - qx) <= self.GRAB + 3 and abs(sy - qy) <= self.GRAB + 3:
+                return i
+        return None
+
+    def _draw_points(self):
+        pts = [self._to_screen(*p) for p in self._points]
+        if len(pts) == 2:
+            self.create_line(*pts[0], *pts[1], fill=self._accent, width=2, dash=(6, 3))
+            (ax, ay), (bx, by) = self._points
+            length = ((bx - ax) ** 2 + (by - ay) ** 2) ** 0.5
+            mx, my = (pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2
+            tid = self.create_text(mx, my - 14, text="%.1f px" % length,
+                                   fill=ui.readable_on(self._accent), font=(MONO, 11, "bold"))
+            bx0, by0, bx1, by1 = self.bbox(tid)
+            rid = self.create_rectangle(bx0 - 4, by0 - 2, bx1 + 4, by1 + 2,
+                                        fill=self._accent, outline="")
+            self.tag_raise(tid, rid)
+        arm = 14
+        for n, (x, y) in enumerate(pts, start=1):
+            # A cross with a gap at its centre, so the point itself stays visible
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                self.create_line(x + 3 * dx, y + 3 * dy, x + arm * dx, y + arm * dy,
+                                 fill=self._accent, width=2)
+            self.create_oval(x - 1, y - 1, x + 1, y + 1, outline=self._accent)
+            tid = self.create_text(x + 9, y + 9, text=str(n), anchor="nw",
+                                   fill=ui.readable_on(self._accent), font=(MONO, 10, "bold"))
+            bx0, by0, bx1, by1 = self.bbox(tid)
+            rid = self.create_rectangle(bx0 - 3, by0 - 1, bx1 + 3, by1 + 1,
+                                        fill=self._accent, outline="")
+            self.tag_raise(tid, rid)
+
     def lock_size(self, wh):
         """Pin the box to (w, h), or pass None to allow free drawing again."""
         self._locked_size = tuple(wh) if wh else None
@@ -653,6 +718,9 @@ class RoiView(tk.Canvas):
 
     def clear_roi(self, event=None):
         if not self._editable:
+            return
+        if self._points_mode:
+            self.set_points([])
             return
         self._roi = None
         self._redraw()
@@ -732,7 +800,9 @@ class RoiView(tk.Canvas):
                                             fill=colour, outline="")
                 self.tag_raise(tid, rid)
 
-        if self._roi:
+        if self._points_mode:
+            self._draw_points()
+        elif self._roi:
             self._draw_marker()
         elif self._drag and self._drag["mode"] == "new":
             x0, y0 = self._to_screen(*self._drag["anchor"])
@@ -907,6 +977,10 @@ class RoiView(tk.Canvas):
     def _on_hover(self, event):
         if not self._editable or self._drag:
             return
+        if self._points_mode:
+            near = self._view is not None and self._point_at(event.x, event.y) is not None
+            self.config(cursor="fleur" if near else "crosshair")
+            return
         self.config(cursor=self._CURSORS.get(self._hit(event.x, event.y), "crosshair"))
 
     # -- interaction --------------------------------------------------------
@@ -915,6 +989,23 @@ class RoiView(tk.Canvas):
         if not self._editable or self._view is None:
             return
         self.focus_set()
+        if self._points_mode:
+            # A point under the pointer is moved; else the next one is placed
+            # (the second moves on a third click), and the same press drags it
+            i = self._point_at(event.x, event.y)
+            pt = self._to_image_f(event.x, event.y)
+            if i is None:
+                if len(self._points) < 2:
+                    self._points.append(pt)
+                    i = len(self._points) - 1
+                else:
+                    i = 1
+                    self._points[1] = pt
+            self._drag = {"mode": "point", "index": i}
+            self._redraw()
+            if self._on_points:
+                self._on_points(self.get_points(), False)
+            return
         hit = self._hit(event.x, event.y)
         if hit:
             self._drag = {"mode": hit, "roi0": dict(self._roi),
@@ -935,6 +1026,12 @@ class RoiView(tk.Canvas):
 
     def _on_drag(self, event):
         if not self._drag:
+            return
+        if self._drag["mode"] == "point":
+            self._points[self._drag["index"]] = self._to_image_f(event.x, event.y)
+            self._redraw()
+            if self._on_points:
+                self._on_points(self.get_points(), False)
             return
         pt = self._to_image(event.x, event.y)
         mode = self._drag["mode"]
@@ -973,6 +1070,12 @@ class RoiView(tk.Canvas):
 
     def _on_release(self, event):
         if not self._drag:
+            return
+        if self._drag["mode"] == "point":
+            self._drag = None
+            self._redraw()
+            if self._on_points:
+                self._on_points(self.get_points(), True)
             return
         if self._drag["mode"] == "new":
             (ax, ay), (bx, by) = self._drag["anchor"], self._drag["cursor"]
@@ -1911,6 +2014,9 @@ def render(parent):
             if scale.get("method") == "ruler":
                 how = "From %d ruler marks %g mm apart" % (scale.get("ticks") or 0,
                                                            scale["value_mm"])
+            elif scale.get("method") == "points":
+                how = "From two points %g mm apart, %d px" % (scale["value_mm"],
+                                                              scale["length_px"])
             else:
                 how = "From %g mm over %d px" % (scale["value_mm"], scale["length_px"])
             oc_note.config(text="%s, %s." % (how, when), fg=TXT_FAINT)
@@ -4755,7 +4861,7 @@ def _open_optical_scale(parent, check):
     win = _dialog(parent, "Calibrate Optical Measurement", 1120, 720)
     _dialog_header(win, "Calibrate Optical Measurement — %s" % check.name,
                    "Draw a box along the ruler lying beside the cable, at the cable's height.")
-    state = {"frame": None, "box": None, "found": None, "why": None}
+    state = {"frame": None, "box": None, "points": [], "found": None, "why": None}
     result = {"saved": False}
 
     foot_in = _dialog_footer(win)
@@ -4789,7 +4895,9 @@ def _open_optical_scale(parent, check):
     ttk.Radiobutton(s2, text="Known length",
                     variable=method_var, value="length").pack(anchor="w")
     ttk.Radiobutton(s2, text="Find the ruler marks",
-                    variable=method_var, value="ruler").pack(anchor="w", pady=(2, 6))
+                    variable=method_var, value="ruler").pack(anchor="w", pady=(2, 0))
+    ttk.Radiobutton(s2, text="Two points a known distance apart",
+                    variable=method_var, value="points").pack(anchor="w", pady=(2, 6))
     method_note = _rail_note(s2, "")
     px_lbl = tk.Label(s2, text="—", bg=BG, fg=TXT_DIM, font=(MONO, 12, "bold"), anchor="w")
     px_lbl.pack(fill="x", pady=(6, 0))
@@ -4820,11 +4928,12 @@ def _open_optical_scale(parent, check):
         """Work out the scale from the box, as Save will."""
         state["found"], state["why"] = None, None
         view.set_outlines([])
-        if state["frame"] is None or state["box"] is None or _mm() is None:
+        if state["frame"] is None or not _marked() or _mm() is None:
             return
         try:
             state["found"] = optical_check.compute_scale(state["frame"], state["box"],
-                                                         method_var.get(), _mm())
+                                                         method_var.get(), _mm(),
+                                                         state["points"])
         except ValueError as e:
             state["why"] = str(e)
             return
@@ -4835,19 +4944,39 @@ def _open_optical_scale(parent, check):
             view.set_outlines([[(x, y - 6), (x, y + 6)] if horizontal else [(x - 6, y), (x + 6, y)]
                                for x, y in ticks], OK_GREEN)
 
+    def _marked():
+        """The box is drawn, or both points are clicked."""
+        if method_var.get() == "points":
+            return len(state["points"]) == 2
+        return state["box"] is not None
+
     def _refresh(*_a):
-        ruler = method_var.get() == "ruler"
+        method = method_var.get()
+        ruler, points = method == "ruler", method == "points"
         method_note.config(text=(
             "Draw the box along the ruler's marks, over at least ten of them; give the "
             "spacing of the finest marks, e.g. 1 mm. The marks found are shown."
             if ruler else
+            "Click two points whose distance apart you know, such as the centres of two "
+            "holes of the fixture, and type that distance. They must be at the cable's "
+            "height: points higher or lower than the cable give a wrong scale. Zoom in "
+            "with the mouse wheel and drag a point to place it exactly; the farther "
+            "apart, the better."
+            if points else
             "Draw a box whose long side runs from one ruler mark to another, e.g. 0 to "
             "100 mm. Zoom in with the mouse wheel to put both ends exactly on the marks; "
             "the longer the stretch, the better."))
-        value_lbl.config(text="Marks every" if ruler else "The box spans")
+        value_lbl.config(text="Marks every" if ruler else "The points are"
+                         if points else "The box spans")
         box, mm = state["box"], _mm()
-        length = max(box["width"], box["height"]) if box else None
-        px_lbl.config(text="%d px long" % length if box else "—")
+        if points:
+            pts = state["points"]
+            px_lbl.config(text="%.1f px apart" % float(np.hypot(pts[1][0] - pts[0][0],
+                                                                pts[1][1] - pts[0][1]))
+                          if len(pts) == 2 else "%d of 2 points" % len(pts))
+        else:
+            length = max(box["width"], box["height"]) if box else None
+            px_lbl.config(text="%d px long" % length if box else "—")
         found = state["found"]
         if found:
             scale_lbl.config(text="%.4f mm / px" % found["mm_per_px"], fg=TXT)
@@ -4860,23 +4989,26 @@ def _open_optical_scale(parent, check):
         else:
             scale_lbl.config(text="—", fg=TXT)
             scale_note.config(text=state["why"] or "", fg=WARN)
-        gates = {"Ruler": state["frame"] is not None, "Box": box is not None,
+        gates = {"Ruler": state["frame"] is not None, "Marked": _marked(),
                  "Millimetres": mm is not None, "Scale": found is not None}
         checklist.config(text="   ".join(("✓ " if ok else "○ ") + n for n, ok in gates.items()))
         _set_btn_enabled(btn_save, all(gates.values()))
-        for badge, ok in zip((b1, b2, b3), (gates["Ruler"], gates["Box"],
+        for badge, ok in zip((b1, b2, b3), (gates["Ruler"], gates["Marked"],
                                             gates["Millimetres"] and gates["Scale"])):
             badge.config(bg=OK_GREEN if ok else ui.SUBTLE, fg=ui.TEXT_ON_DARK if ok else TXT)
         if state["frame"] is None:
-            banner.config(text="Capture the ruler beside the cable")
-        elif box is None:
-            banner.config(text="Draw a box along the ruler")
+            banner.config(text="Capture the ruler or the points beside the cable"
+                          if points else "Capture the ruler beside the cable")
+        elif not _marked():
+            banner.config(text="Click point %d" % (len(state["points"]) + 1) if points
+                          else "Draw a box along the ruler")
         elif mm is None:
             banner.config(text="Type the millimetres")
         elif found is None:
             banner.config(text="No scale from this box — see the note on the right")
         else:
-            banner.config(text="Check the box on the ruler, then Save")
+            banner.config(text="Check the two points, then Save" if points
+                          else "Check the box on the ruler, then Save")
 
     def _update(*_a):
         _compute()
@@ -4887,23 +5019,45 @@ def _open_optical_scale(parent, check):
         if final:
             _update()
 
+    def _points_changed(pts, final=True):
+        state["points"] = pts
+        if final:
+            _update()
+        else:
+            _refresh()
+
+    def _method_changed(*_a):
+        points = method_var.get() == "points"
+        view.set_points_mode(points, _points_changed)
+        # The box stays kept while the points are shown, for switching back
+        view.set_roi(None if points else state["box"], notify=False)
+        _update()
+
     def _on_frame(frames, label):
         state["frame"] = frames[0]
         h, w = frames[0].shape[:2]
-        if state["box"] is None and previous and tuple(previous["frame_size"]) == (w, h):
-            view.set_roi(previous["box"], notify=False)
-            state["box"] = dict(previous["box"])
+        if previous and tuple(previous["frame_size"]) == (w, h):
+            if state["box"] is None and previous.get("box"):
+                state["box"] = dict(previous["box"])
+                if method_var.get() != "points":
+                    view.set_roi(state["box"], notify=False)
+            if (not state["points"] and previous.get("method") == "points"
+                    and previous.get("points")):
+                state["points"] = [tuple(p) for p in previous["points"]]
+                view.set_points(state["points"], notify=False)
         _update()
 
     source = _FrameSource(win, view, bar, frame_lbl, cam, cam_name, _on_frame)
 
     def _save():
-        if state["frame"] is None or state["box"] is None or _mm() is None or not state["found"]:
+        if state["frame"] is None or not _marked() or _mm() is None or not state["found"]:
             return
         if not _size_mismatch_ok(win, cam, cam_name, state["frame"]):
             return
         try:
-            check.save_scale(state["frame"], state["box"], method_var.get(), _mm())
+            points = method_var.get() == "points"
+            check.save_scale(state["frame"], None if points else state["box"], method_var.get(),
+                             _mm(), state["points"] if points else None)
         except (ValueError, OSError) as e:
             messagebox.showerror("Save Failed", str(e), parent=win)
             return
@@ -4919,11 +5073,13 @@ def _open_optical_scale(parent, check):
         win.destroy()
 
     mm_var.trace_add("write", _update)
-    method_var.trace_add("write", _update)
+    method_var.trace_add("write", _method_changed)
     btn_save.configure(command=_save)
     btn_cancel.configure(command=_close)
     win.protocol("WM_DELETE_WINDOW", _close)
     win.bind("<Escape>", lambda e: _close())
+    if method_var.get() == "points":
+        _method_changed()
     _refresh()
     parent.wait_window(win)
     return result["saved"]
