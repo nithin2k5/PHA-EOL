@@ -4960,7 +4960,7 @@ def _open_optical_teach(parent, check, part_number=None):
     # The frames being taught from, the two boxes, which is being drawn, and
     # the last measurement
     state = {"frames": None, "area": None, "cap": None, "mode": "area", "result": None,
-             "why": None, "busy": False, "seq": 0}
+             "why": None, "busy": False, "seq": 0, "running": False, "saving": False}
     out = {"saved": None}
 
     foot_in = _dialog_footer(win)
@@ -5160,7 +5160,7 @@ def _open_optical_teach(parent, check, part_number=None):
             return
         gates = _gates()
         checklist.config(text="  ".join(("✓ " if ok else "○ ") + n for n, ok in gates.items()))
-        _set_btn_enabled(btn_save, all(gates.values()))
+        _set_btn_enabled(btn_save, all(gates.values()) and not state["saving"])
         for badge, ok in zip((b1, b2, b3, b4, b5, b6), gates.values()):
             badge.config(bg=OK_GREEN if ok else ui.SUBTLE, fg=ui.TEXT_ON_DARK if ok else TXT)
         if not reteach:
@@ -5202,9 +5202,10 @@ def _open_optical_teach(parent, check, part_number=None):
         _refresh()
 
     def _measure():
-        """Measure the frames with the boxes drawn, on a worker thread."""
+        """Measure the frames with the boxes drawn, on a worker thread. One
+        worker at a time: a change made while one runs (a limit being typed)
+        is measured when it ends, rather than starting another beside it."""
         state["seq"] += 1
-        seq = state["seq"]
         state["why"] = None
         if state["frames"] is None or not _cap_inside():
             state["busy"] = False
@@ -5212,6 +5213,11 @@ def _open_optical_teach(parent, check, part_number=None):
             return
         state["busy"] = True
         state["result"] = None
+        if state["running"]:
+            _refresh()
+            return      # measured again when the running one ends
+        state["running"] = True
+        seq = state["seq"]
         frames, area, cap_box = state["frames"], dict(state["area"]), dict(state["cap"])
         side, limits = side_var.get(), _limits()
         res = {}
@@ -5233,8 +5239,10 @@ def _open_optical_teach(parent, check, part_number=None):
             if worker.is_alive():
                 win.after(60, _wait)
                 return
+            state["running"] = False
             if seq != state["seq"]:
-                return      # a newer measurement is on its way
+                _measure()  # changed meanwhile: measure what is drawn now
+                return
             state["busy"] = False
             state["why"] = res.get("why")
             _show_measured(res.get("r"))
@@ -5281,18 +5289,46 @@ def _open_optical_teach(parent, check, part_number=None):
             return
         if not _size_mismatch_ok(win, cam, cam_name, state["frames"][0]):
             return
+        # Measured again and saved on a worker thread, so the window keeps
+        # drawing; Save and Cancel wait for it
+        state["saving"] = True
+        _set_btn_enabled(btn_save, False)
+        _set_btn_enabled(btn_cancel, False)
         win.config(cursor="watch")
-        win.update_idletasks()
-        try:
-            check.teach(pno, state["frames"], state["area"], state["cap"], side_var.get(), lim)
-        except (ValueError, OSError) as e:
-            win.config(cursor="")
-            messagebox.showerror("Save Failed", str(e), parent=win)
-            return
-        out["saved"] = pno
-        _close()
+        args = (pno, state["frames"], dict(state["area"]), dict(state["cap"]),
+                side_var.get(), lim)
+        done = {}
+
+        def _work():
+            try:
+                check.teach(*args)
+            except (ValueError, OSError) as e:
+                done["why"] = str(e)
+            except Exception as e:      # shown, not lost with the thread
+                done["why"] = "Could not save: %s" % e
+
+        worker = threading.Thread(target=_work, daemon=True)
+        worker.start()
+
+        def _wait():
+            if worker.is_alive():
+                win.after(60, _wait)
+                return
+            state["saving"] = False
+            if "why" in done:
+                win.config(cursor="")
+                _set_btn_enabled(btn_cancel, True)
+                _refresh()
+                messagebox.showerror("Save Failed", done["why"], parent=win)
+                return
+            out["saved"] = pno
+            _close()
+
+        _wait()
 
     def _close():
+        if state["saving"]:
+            return      # closed when the save ends
         alive["v"] = False
         source.close()
         try:

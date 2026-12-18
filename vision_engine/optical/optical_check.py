@@ -32,6 +32,7 @@ Methodology:
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -57,6 +58,10 @@ FRAMES = 3
 # Which end of the inspection area the cap is at, and the engine's direction
 # from the cap towards the foam for it, in image degrees (y points down)
 SIDES = ("left", "right", "top", "bottom")
+# One measurement at a time, in every OpticalCheck: the teach dialog starts a
+# measurement on each change while Save measures again, and the engine is not
+# known to be safe to run twice at once
+_ENGINE_LOCK = threading.RLock()
 _ANGLE = {"left": 0.0, "top": 90.0, "right": 180.0, "bottom": 270.0}
 
 # Calibration methods: a box spanning a known length, or the ruler's marks
@@ -368,6 +373,10 @@ class OpticalCheck:
         """Measure `frames` (averaged) in the inspection area `roi` with the
         taught cap `cap` (a library entry), judged against `limits`; without
         limits the lengths are measured but not judged."""
+        with _ENGINE_LOCK:
+            return self._measure(frames, roi, side, cap, limits, part_number)
+
+    def _measure(self, frames, roi, side, cap, limits, part_number) -> OpticalResult:
         start = time.time()
 
         def _error(msg: str, frame=None, inspection=None) -> OpticalResult:
@@ -442,10 +451,12 @@ class OpticalCheck:
         """The taught cap: its picture cut from `frames` (averaged) around
         `cap_box`, as the engine keeps it. Raises ValueError for a box too
         small to be a cap."""
-        frame = average_frames(frames)
-        x0, y0 = cap_box["x"], cap_box["y"]
-        crop = cut_reference(frame, (x0, y0, x0 + cap_box["width"], y0 + cap_box["height"]))
-        return library_entry(crop, frame.shape[1])
+        with _ENGINE_LOCK:
+            frame = average_frames(frames)
+            x0, y0 = cap_box["x"], cap_box["y"]
+            crop = cut_reference(frame, (x0, y0, x0 + cap_box["width"],
+                                         y0 + cap_box["height"]))
+            return library_entry(crop, frame.shape[1])
 
     def teach(self, part_number: str, frames, roi: dict, cap_box: dict, side: str,
               limits: dict) -> Tuple[dict, OpticalResult]:
@@ -460,8 +471,9 @@ class OpticalCheck:
             raise ValueError(check_limits(limits))
         if not box_inside(cap_box, roi):
             raise ValueError("The cap box must lie inside the inspection area.")
-        cap = self.cap_entry(frames, cap_box)
-        result = self.measure(frames, roi, side, cap, limits, part_number)
+        with _ENGINE_LOCK:
+            cap = self.cap_entry(frames, cap_box)
+            result = self.measure(frames, roi, side, cap, limits, part_number)
         if result.judgement == "ERROR":
             raise ValueError("The good part could not be measured: %s" % result.error)
         h, w = frames[0].shape[:2]
