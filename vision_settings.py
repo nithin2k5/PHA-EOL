@@ -960,8 +960,8 @@ class RoiView(tk.Canvas):
 
 _ORPHAN = "!unmapped:"
 
-# The tabs: each camera runs both checks, each with its own taught parts.
-# (tab, camera source, check, label in the bar)
+# The tabs: each camera's checks, each with its own taught parts.
+# (tab, camera source, check, label)
 _TABS = (("cam1_stripes", "cam1", "stripes", "CAM1 - STRIPES"),
          ("cam1_obj", "cam1", "object", "CAM1 - OBJ"),
          ("cam1_measure", "cam1", "measure", "CAM1 - MEASURE"),
@@ -969,6 +969,10 @@ _TABS = (("cam1_stripes", "cam1", "stripes", "CAM1 - STRIPES"),
          ("cam2_stripes", "cam2", "stripes", "CAM2 - STRIPES"),
          ("cam2_obj", "cam2", "object", "CAM2 - OBJ"),
          ("cam2_optical", "cam2", "optical", "CAM2 - OPTICAL"))
+
+# Each check's name on its tab, under its camera
+_CHECK_TITLES = {"stripes": "Stripes", "object": "Object", "measure": "Cable Measurement",
+                 "optical": "Optical Measurement"}
 
 # The tab last open, so the page reopens on it
 _last_tab = {"tab": _TABS[0][0]}
@@ -1005,47 +1009,75 @@ def render(parent):
     content = tk.Frame(parent, bg=BG)
     content.pack(fill="both", expand=True, padx=18, pady=14)
     content.columnconfigure(0, weight=1)
-    content.rowconfigure(2, weight=1)
+    content.rowconfigure(3, weight=1)
 
-    # ── Navbar: a tab for each camera's two checks ─────────────────────────
-    # The bar shows which is open, underlined, a dot for how the tab's
-    # camera is, and the open tab's camera state in words at the right.
-    nav_wrap = tk.Frame(content, bg=LINE)
-    nav_wrap.grid(row=0, column=0, sticky="ew", pady=(0, 12))
-    nav = tk.Frame(nav_wrap, bg=PANEL, height=54)
-    nav.pack(fill="x", padx=1, pady=1)
-    nav.pack_propagate(False)
-
-    pill = tk.Frame(nav, bg=ui.SUBTLE, padx=12, pady=5)
-    pill.pack(side="right", padx=14)
-    pill_dot = tk.Label(pill, text="●", bg=ui.SUBTLE, fg=TXT_FAINT, font=(FONT, 12))
-    pill_dot.pack(side="left", padx=(0, 6))
-    pill_txt = tk.Label(pill, text="Checking camera…", bg=ui.SUBTLE, fg=TXT,
-                        font=(FONT, 11, "bold"))
-    pill_txt.pack(side="left")
-
-    pages, tabs = {}, {}
+    # ── Top: the cameras, then the chosen camera's checks ──────────────────
+    # A switch for each camera, with how it is, and beside it the chosen
+    # camera's device, its buttons and whether it checks the parts. Under
+    # it, a tab for each of that camera's checks.
+    pages, tabs, cams = {}, {}, {}
     source_of = {tab: source for tab, source, _, _ in _TABS}
     # (state in words, colour) of each camera
     cam_states = {"cam1": ("Checking camera…", TXT_FAINT),
                   "cam2": ("Checking camera…", TXT_FAINT)}
     shown = {"tab": _last_tab["tab"] if _last_tab["tab"] in source_of else _TABS[0][0]}
+    # The check last open on each camera, so switching camera comes back to it
+    last_on = {source: next(t for t, s, _, _ in _TABS if s == source)
+               for source in ("cam1", "cam2")}
+    last_on[source_of[shown["tab"]]] = shown["tab"]
+
+    cam_wrap = tk.Frame(content, bg=LINE)
+    cam_wrap.grid(row=0, column=0, sticky="ew")
+    cam_bar = tk.Frame(cam_wrap, bg=PANEL)
+    cam_bar.pack(fill="x", padx=1, pady=1)
+    switch = tk.Frame(cam_bar, bg=PANEL)
+    switch.pack(side="left", padx=10, pady=10)
+    # The chosen camera's own strip: device, buttons, on/off
+    strips = tk.Frame(cam_bar, bg=PANEL)
+    strips.pack(side="right", fill="y", padx=(0, 14))
+
+    def _camera_button(source):
+        number = source[-1]
+        box = tk.Frame(switch, bg=PANEL, cursor="hand2", padx=16, pady=6,
+                       highlightthickness=2, highlightbackground=LINE)
+        box.pack(side="left", padx=(0, 10))
+        top = tk.Frame(box, bg=PANEL)
+        top.pack(anchor="w")
+        dot = tk.Label(top, text="●", bg=PANEL, fg=TXT_FAINT, font=(FONT, 13))
+        dot.pack(side="left", padx=(0, 8))
+        name = tk.Label(top, text="Camera %s" % number, bg=PANEL, fg=TXT,
+                        font=(FONT, 15, "bold"))
+        name.pack(side="left")
+        state = tk.Label(box, text="Checking camera…", bg=PANEL, fg=TXT_DIM,
+                         font=(FONT, 10), anchor="w")
+        state.pack(anchor="w", padx=(25, 0))
+        cams[source] = {"box": box, "top": top, "dot": dot, "name": name,
+                        "state": state, "hover": False}
+        for w_ in (box, top, dot, name, state):
+            w_.bind("<Button-1>", lambda e, s=source: _show_tab(last_on[s]))
+            w_.bind("<Enter>", lambda e, s=source: _hover_camera(s, True))
+            w_.bind("<Leave>", lambda e, s=source: _hover_camera(s, False))
+
+    def _hover_camera(source, on):
+        cams[source]["hover"] = on
+        _paint_tabs()
+
+    tab_wrap = tk.Frame(content, bg=BG)
+    tab_wrap.grid(row=1, column=0, sticky="ew", pady=(6, 12))
+    tab_bar = tk.Frame(tab_wrap, bg=BG)
+    tab_bar.pack(fill="x")
+    tk.Frame(tab_wrap, bg=LINE, height=1).pack(fill="x")
 
     def _tab(key, title):
-        tab = tk.Frame(nav, bg=PANEL, cursor="hand2")
-        tab.pack(side="left", fill="y", padx=(8 if key == _TABS[0][0] else 0, 0))
+        tab = tk.Frame(tab_bar, bg=BG, cursor="hand2")
         # The open tab is underlined
-        mark = tk.Frame(tab, bg=PANEL, height=4)
+        mark = tk.Frame(tab, bg=BG, height=4)
         mark.pack(side="bottom", fill="x")
-        row = tk.Frame(tab, bg=PANEL, padx=18)
-        row.pack(fill="both", expand=True)
-        dot = tk.Label(row, text="●", bg=PANEL, fg=TXT_FAINT, font=(FONT, 12))
-        dot.pack(side="left", padx=(0, 8))
-        name = tk.Label(row, text=title, bg=PANEL, fg=ACCENT, font=(FONT, 13, "bold"))
-        name.pack(side="left")
-        tabs[key] = {"frame": tab, "row": row, "mark": mark, "dot": dot, "name": name,
-                     "hover": False}
-        for w_ in (tab, row, dot, name):
+        name = tk.Label(tab, text=title, bg=BG, fg=TXT_DIM, font=(FONT, 13, "bold"),
+                        padx=18, pady=8)
+        name.pack(fill="both", expand=True)
+        tabs[key] = {"frame": tab, "mark": mark, "name": name, "hover": False}
+        for w_ in (tab, name):
             w_.bind("<Button-1>", lambda e, k=key: _show_tab(k))
             w_.bind("<Enter>", lambda e, k=key: _hover_tab(k, True))
             w_.bind("<Leave>", lambda e, k=key: _hover_tab(k, False))
@@ -1057,20 +1089,40 @@ def render(parent):
     def _paint_tabs():
         if not alive["page"]:
             return
+        chosen = source_of[shown["tab"]]
+        for source, c in cams.items():
+            active = source == chosen
+            fill = ui.ACCENT_SOFT if active or c["hover"] else PANEL
+            for w_ in (c["box"], c["top"], c["dot"], c["name"], c["state"]):
+                w_.config(bg=fill)
+            c["box"].config(highlightbackground=ui.ACCENT_FILL if active else LINE)
+            c["name"].config(fg=ACCENT if active else TXT)
+            text, color = cam_states[source]
+            c["dot"].config(fg=color)
+            c["state"].config(text=text, fg=color if color != TXT_FAINT else TXT_DIM)
         for key, t in tabs.items():
             active = key == shown["tab"]
-            fill = ui.ACCENT_SOFT if t["hover"] and not active else PANEL
-            for w_ in (t["frame"], t["row"], t["dot"], t["name"]):
+            fill = ui.ACCENT_SOFT if t["hover"] and not active else BG
+            for w_ in (t["frame"], t["name"]):
                 w_.config(bg=fill)
             t["mark"].config(bg=ui.ACCENT_FILL if active else fill)
             t["name"].config(fg=ACCENT if active else TXT_DIM)
-            t["dot"].config(fg=cam_states[source_of[key]][1])
-        text, color = cam_states[source_of[shown["tab"]]]
-        pill_txt.config(text=text)
-        pill_dot.config(fg=color)
 
     def _show_tab(key):
         shown["tab"] = _last_tab["tab"] = key
+        source = source_of[key]
+        last_on[source] = key
+        # Only the chosen camera's checks, in their order, and its strip
+        for t in tabs.values():
+            t["frame"].pack_forget()
+        for k, s, _, _ in _TABS:
+            if s == source:
+                tabs[k]["frame"].pack(side="left")
+        for s, strip in cam_strips.items():
+            if s == source:
+                strip.pack(side="right", fill="y")
+            else:
+                strip.pack_forget()
         for k, page in pages.items():
             if k == key:
                 page.grid()
@@ -1078,14 +1130,16 @@ def render(parent):
                 page.grid_remove()
         _paint_tabs()
 
-    for key, _, _, title in _TABS:
-        _tab(key, title)
+    for source in ("cam1", "cam2"):
+        _camera_button(source)
+    for key, _, kind, _ in _TABS:
+        _tab(key, _CHECK_TITLES[kind])
 
     if not _cv2_ok or not _pil_ok:
         missing = " and ".join(n for n, ok in
                                (("opencv-python", _cv2_ok), ("Pillow", _pil_ok)) if not ok)
         bar = tk.Frame(content, bg=ui.ROW_BAND)
-        bar.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        bar.grid(row=2, column=0, sticky="ew", pady=(0, 12))
         tk.Label(bar, text="  %s is not installed — vision is unavailable until it is."
                            % missing, bg=ui.ROW_BAND, fg=TXT,
                  font=(FONT, 11, "bold"), pady=6).pack(anchor="w")
@@ -1093,7 +1147,7 @@ def render(parent):
     def _page(key, about):
         """A tab's page: a line on what it checks, then its body."""
         page = tk.Frame(content, bg=BG)
-        page.grid(row=2, column=0, sticky="nsew")
+        page.grid(row=3, column=0, sticky="nsew")
         page.columnconfigure(0, weight=1)
         page.rowconfigure(1, weight=1)
         tk.Label(page, text=about, bg=BG, fg=TXT_DIM, font=(FONT, 11),
@@ -1113,10 +1167,11 @@ def render(parent):
         rail_scroll.grid_propagate(False)
         return rail_scroll.body
 
-    # ── A camera's card, on both of its tabs ───────────────────────────────
-    # Each camera's device, its state and whether it checks the parts at
-    # all. Both of a camera's tabs show the same card, kept in step.
+    # ── A camera's strip, in the top bar while it is chosen ────────────────
+    # Each camera's device, its buttons and whether it checks the parts at
+    # all, shown once for all of the camera's checks.
     cam_cards = {"cam1": [], "cam2": []}
+    cam_strips = {}
     check_vars = {}
     # Called when a camera is set up afresh, by each of its pages
     on_camera_changed = {"cam1": [], "cam2": []}
@@ -1180,36 +1235,43 @@ def render(parent):
             return
         v_cfg.update(cfg)
 
-    def _camera_card(rail, source):
+    def _camera_strip(source):
         number = source[-1]
-        card = _card(rail, "Camera %s" % number, icon="camera")
-        card.pack(fill="x", padx=(0, 6))
-        cb = card.body
-        widgets = {"device": _kv_row(cb, "Device", "—", mono=True),
-                   "res": _kv_row(cb, "Resolution", "—", mono=True),
-                   "state": _kv_row(cb, "State", "Checking…", value_fg=TXT_DIM)}
+        strip = tk.Frame(strips, bg=PANEL)
+        cam_strips[source] = strip
+        info = tk.Frame(strip, bg=PANEL)
+        info.pack(side="left", padx=(0, 16))
+        widgets = {}
+        for key, label in (("device", "Device"), ("res", "Resolution")):
+            row = tk.Frame(info, bg=PANEL)
+            row.pack(anchor="w")
+            tk.Label(row, text=label, bg=PANEL, fg=TXT_DIM, font=(FONT, 10),
+                     width=10, anchor="w").pack(side="left")
+            widgets[key] = tk.Label(row, text="—", bg=PANEL, fg=TXT, font=(MONO, 11),
+                                    anchor="w")
+            widgets[key].pack(side="left")
+        # The state is shown on the camera's switch; kept here for _paint_camera
+        widgets["state"] = cams[source]["state"]
         cam_cards[source].append(widgets)
-        btns = tk.Frame(cb, bg=PANEL)
-        btns.pack(fill="x", pady=(10, 0))
-        _btn(btns, "Configure…", BTN_NEUTRAL, icon="gear",
-             command=lambda: _configure_camera(source)).pack(side="left")
-        _btn(btns, "Re-check", BTN_NEUTRAL, icon="refresh",
-             command=lambda: _refresh_camera(source)).pack(side="left", padx=(6, 0))
+        _btn(strip, "Configure…", BTN_NEUTRAL, icon="gear",
+             command=lambda: _configure_camera(source)).pack(side="left", pady=12)
+        _btn(strip, "Re-check", BTN_NEUTRAL, icon="refresh",
+             command=lambda: _refresh_camera(source)).pack(side="left", padx=(6, 16), pady=12)
 
-        if source not in check_vars:
-            # Before each camera had its own setting, one turned both on or off
-            key = _CHECK_KEYS[source]
-            check_vars[source] = tk.BooleanVar(
-                value=bool(v_cfg.get(key, v_cfg.get("vision_enabled", True))))
-            check_vars[source].trace_add("write", lambda *_a: _save_check_on(source))
-        tk.Frame(cb, bg=LINE, height=1).pack(fill="x", pady=(12, 10))
-        ttk.Checkbutton(cb, text="Camera %s checks the parts" % number,
-                        variable=check_vars[source]).pack(fill="x")
-        tk.Label(cb, text="All its checks: stripes, object, the optical measurement "
-                          "and, on camera 1, the cable measurement. Saved as soon as it "
-                          "is clicked.",
-                 bg=PANEL, fg=TXT_FAINT, font=(FONT, 10), anchor="w",
-                 wraplength=265, justify="left").pack(fill="x", padx=(22, 0))
+        # Before each camera had its own setting, one turned both on or off
+        key = _CHECK_KEYS[source]
+        check_vars[source] = tk.BooleanVar(
+            value=bool(v_cfg.get(key, v_cfg.get("vision_enabled", True))))
+        check_vars[source].trace_add("write", lambda *_a: _save_check_on(source))
+        on_box = tk.Frame(strip, bg=PANEL)
+        on_box.pack(side="left")
+        ttk.Checkbutton(on_box, text="Camera %s checks the parts" % number,
+                        variable=check_vars[source]).pack(anchor="w")
+        tk.Label(on_box, text="All its checks below. Saved as soon as it is clicked.",
+                 bg=PANEL, fg=TXT_FAINT, font=(FONT, 9), anchor="w").pack(anchor="w")
+
+    for source in ("cam1", "cam2"):
+        _camera_strip(source)
 
     # ══ Object check: the right part is in the fixture ════════════════════
     def _object_page(key, source):
@@ -1319,16 +1381,13 @@ def render(parent):
                 return "orphan", sel[0][len(_ORPHAN):]
             return "part", sel[0]
 
-        # ── Right rail: camera ─────────────────────────────────────────────
-        _camera_card(rail, source)
-
         # ── Right rail: part coverage ──────────────────────────────────────
         # The parts table audits datasets — files that exist and whether
         # they're wired up. This audits the other direction: real parts in the
         # master that the line will build with no vision dataset at all, which
         # is the actual production exposure, not a stray file on disk.
         cov_card = _card(rail, "Part Coverage", icon="clipboard")
-        cov_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        cov_card.pack(fill="x", padx=(0, 6))
         cvb = cov_card.body
         tk.Label(cvb, text="Parts in the model master with no object check on camera %s."
                            % number,
@@ -1611,12 +1670,9 @@ def render(parent):
 
         rail = _rail(body)
 
-        # ── Right rail: camera ─────────────────────────────────────────────
-        _camera_card(rail, source)
-
         # ── Right rail: how it judges ──────────────────────────────────────
         how_card = _card(rail, "How It Judges", icon="info")
-        how_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        how_card.pack(fill="x", padx=(0, 6))
         for line in ("Each group has a cable ROI along the cable and a stripes ROI inside it.",
                      "A part passes when every group's cable colour, stripe count and stripe "
                      "colours match the good part it was taught from.",
@@ -1774,12 +1830,9 @@ def render(parent):
 
         rail = _rail(body)
 
-        # ── Right rail: camera ─────────────────────────────────────────────
-        _camera_card(rail, source)
-
         # ── Right rail: scale ──────────────────────────────────────────────
         sc_card = _card(rail, "Scale", icon="gear")
-        sc_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        sc_card.pack(fill="x", padx=(0, 6))
         sc_value = _kv_row(sc_card.body, "mm per pixel", "—", mono=True)
         sc_size = _kv_row(sc_card.body, "Set at", "—", mono=True)
         sc_note = tk.Label(sc_card.body, text="", bg=PANEL, fg=TXT_FAINT, font=(FONT, 10),
@@ -1976,12 +2029,9 @@ def render(parent):
 
         rail = _rail(body)
 
-        # ── Right rail: camera ─────────────────────────────────────────────
-        _camera_card(rail, source)
-
         # ── Right rail: calibration ────────────────────────────────────────
         oc_card = _card(rail, "Calibration", icon="gear")
-        oc_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        oc_card.pack(fill="x", padx=(0, 6))
         oc_value = _kv_row(oc_card.body, "mm per pixel", "—", mono=True)
         oc_size = _kv_row(oc_card.body, "Set at", "—", mono=True)
         oc_note = tk.Label(oc_card.body, text="", bg=PANEL, fg=TXT_FAINT, font=(FONT, 10),
