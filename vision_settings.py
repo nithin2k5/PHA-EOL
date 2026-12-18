@@ -384,6 +384,20 @@ def _kv_row(parent, label, value="—", value_fg=TXT, mono=False):
     return v
 
 
+def _new_frame(stream, seen):
+    """The stream's newest frame for a live view, uncopied and read-only, or
+    None when it is the one drawn last. `seen` is a dict the view keeps for
+    this. A 4K frame takes about 30 ms to copy, and redrawing the same one on
+    every tick kept the window's thread busy."""
+    count = stream.frames_read()
+    if seen.get("count") == count:
+        return None
+    frame = stream.peek()
+    if frame is not None:
+        seen["count"] = count
+    return frame
+
+
 def _to_photo(img_bgr, box_w, box_h):
     """BGR ndarray → PhotoImage scaled to fit (box_w, box_h). Returns (photo, scale)."""
     if img_bgr.ndim == 2:
@@ -457,7 +471,7 @@ class RoiView(tk.Canvas):
         self._on_change = on_change
         self._editable = editable
         self._image = None          # BGR ndarray
-        self._shown = None          # what is drawn: _image, enhanced or not
+        self._shown = None          # _image enhanced whole, made when zoomed in
         self._pic = None            # _shown scaled for the view (see _draw_picture)
         self._enhanced = enhanced
         self._roi = None            # {"x","y","width","height"} in image coords
@@ -503,7 +517,9 @@ class RoiView(tk.Canvas):
     def set_image(self, img, keep_roi=True):
         prev_shape = None if self._image is None else self._image.shape[:2]
         self._image = img
-        self._shown = enhance(img) if img is not None and self._enhanced else img
+        # Enhancing a 4K frame takes about 150 ms, so it is done to what is
+        # drawn (see _draw_picture), and to the whole frame only when zoomed in
+        self._shown = None
         self._pic = None
         if img is not None:
             if not keep_roi:
@@ -744,12 +760,20 @@ class RoiView(tk.Canvas):
         of a drag, it is drawn from the scaled picture kept, bright and
         darkened, and only the bright patch inside the ROI is built anew.
         """
-        img = self._shown
-        key = (s, ox, oy, dw, dh, cw, ch, self._zoom <= 1.0)
+        img = self._image
+        whole = self._zoom <= 1.0
+        if self._enhanced and not whole:
+            # Zoomed in, the real pixels show: enhance the frame itself, once
+            if self._shown is None:
+                self._shown = enhance(img)
+            img = self._shown
+        key = (s, ox, oy, dw, dh, cw, ch, whole)
         pic = self._pic
         fresh = pic is None or pic["img"] is not img or pic["key"] != key
         if fresh:
-            pic = self._pic = self._view_patch(img, s, ox, oy, dw, dh, cw, ch, key)
+            pic = self._pic = self._view_patch(
+                img, s, ox, oy, dw, dh, cw, ch, key,
+                enhance if self._enhanced and whole else None)
         if pic is None:
             return
         # The ROI, cut to the part of the picture drawn, in that part's pixels
@@ -762,7 +786,11 @@ class RoiView(tk.Canvas):
         if fresh:
             rgb = pic["rgb"]
             if self._roi:
-                rx0, ry0, rx1, ry1 = roi
+                # The region's pixels in rgb's, which is smaller when shrunk
+                x0, y0, x1, y1 = pic["region"]
+                kx, ky = rgb.shape[1] / (x1 - x0), rgb.shape[0] / (y1 - y0)
+                rx0, ry0 = int(roi[0] * kx), int(roi[1] * ky)
+                rx1, ry1 = int(round(roi[2] * kx)), int(round(roi[3] * ky))
                 out = (rgb * self.DIM).astype(rgb.dtype)
                 out[ry0:ry1, rx0:rx1] = rgb[ry0:ry1, rx0:rx1]
                 rgb = out
@@ -781,7 +809,8 @@ class RoiView(tk.Canvas):
             pic["dim_photo"] = ImageTk.PhotoImage(Image.fromarray(
                 (np.asarray(pic["bright"]) * self.DIM).astype(np.uint8)))
         self.create_image(*pic["at"], image=pic["dim_photo"], anchor="nw")
-        fx, fy = pic["size"][0] / pic["rgb"].shape[1], pic["size"][1] / pic["rgb"].shape[0]
+        x0, y0, x1, y1 = pic["region"]
+        fx, fy = pic["size"][0] / (x1 - x0), pic["size"][1] / (y1 - y0)
         box = (round(roi[0] * fx), round(roi[1] * fy), round(roi[2] * fx), round(roi[3] * fy))
         if box[2] > box[0] and box[3] > box[1]:
             self._photo = ImageTk.PhotoImage(pic["bright"].crop(box))
@@ -789,7 +818,7 @@ class RoiView(tk.Canvas):
                               image=self._photo, anchor="nw")
 
     @staticmethod
-    def _view_patch(img, s, ox, oy, dw, dh, cw, ch, key):
+    def _view_patch(img, s, ox, oy, dw, dh, cw, ch, key, prepare=None):
         """The part of `img` the view shows, and how it is scaled: all of it
         fitted into (dw, dh), or when zoomed in just the part in view --
         scaling the whole frame at 16x would build an image hundreds of
@@ -812,6 +841,13 @@ class RoiView(tk.Canvas):
             # edge is where the camera saw it
             resample = Image.Resampling.NEAREST if s >= 2 else Image.Resampling.BILINEAR
         patch = img[y0:y1, x0:x1]
+        if w < patch.shape[1] and h < patch.shape[0]:
+            # Drawn smaller than it is: shrink it first, so the colours are
+            # converted and the picture scaled on a few hundred thousand
+            # pixels rather than on a 4K frame's eight million
+            patch = cv2.resize(patch, (w, h), interpolation=cv2.INTER_AREA)
+        if prepare is not None:
+            patch = prepare(patch)
         rgb = cv2.cvtColor(patch, cv2.COLOR_GRAY2RGB if patch.ndim == 2 else cv2.COLOR_BGR2RGB)
         return {"img": img, "key": key, "at": at, "region": (x0, y0, x1, y1), "rgb": rgb,
                 "size": (w, h), "resample": resample,
@@ -2713,12 +2749,13 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
                              "Import reference images, or set a camera up first.")
         _set_live(False)
 
+    drawn = {}      # which frame the live view drew last (see _new_frame)
     def _tick():
         if not alive["v"]:
             return
         s = stream["s"]
         if live["on"] and s is not None:
-            frame = s.latest()
+            frame = _new_frame(s, drawn)
             if frame is not None:
                 view.set_image(frame)
             elif not s.is_alive():
@@ -3452,12 +3489,13 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
 
     btn_rescan.configure(command=_scan)
 
+    drawn = {}      # which frame the live view drew last (see _new_frame)
     def _tick():
         if not alive["v"]:
             return
         s = stream["s"]
         if s is not None:
-            frame = s.latest()
+            frame = _new_frame(s, drawn)
             if frame is not None:
                 preview.set_image(frame)
                 preview.set_hint("%d x %d" % (frame.shape[1], frame.shape[0]))
@@ -4240,12 +4278,13 @@ def _open_stripe_teach(parent, check, part_number=None):
                              % (check.name, cam_name))
         _set_live(False)
 
+    drawn = {}      # which frame the live view drew last (see _new_frame)
     def _tick():
         if not alive["v"]:
             return
         s = stream["s"]
         if live["on"] and s is not None:
-            frame = s.latest()
+            frame = _new_frame(s, drawn)
             if frame is not None:
                 view.set_image(frame)
             elif not s.is_alive():
@@ -4494,6 +4533,7 @@ class _FrameSource:
         self.live = False
         self.capturing = False
         self.stream = None
+        self._drawn = {}    # which frame the live view drew last (see _new_frame)
         self.btn_capture = _btn(bar, "Capture Frame", BTN_SUCCESS, icon="camera",
                                 command=self.capture)
         self.btn_live = _btn(bar, "Live View", BTN_NEUTRAL, icon="play",
@@ -4588,7 +4628,7 @@ class _FrameSource:
             return
         s = self.stream
         if self.live and s is not None:
-            frame = s.latest()
+            frame = _new_frame(s, self._drawn)
             if frame is not None:
                 self.view.set_image(frame)
             elif not s.is_alive():

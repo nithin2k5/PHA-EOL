@@ -161,7 +161,9 @@ class LiveCameraView(tk.Frame):
         # the same picture on every tick kept the window's thread busy.
         count = self.stream.frames_read() if self.stream is not None else None
         if self.held is None and (count is None or count != self.shown_count):
-            frame = self.stream.latest() if self.stream is not None else None
+            # The stream's own small copy: the full frame from a 4K camera
+            # takes far longer to copy and shrink than a tick allows
+            frame = self.stream.preview() if self.stream is not None else None
             if frame is not None:
                 if self.show(frame):
                     self.shown_count = count

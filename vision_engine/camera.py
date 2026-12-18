@@ -36,6 +36,22 @@ _MAX_CONSECUTIVE_READ_FAILURES = 50
 # Tried in this order (see the module docstring)
 _BACKENDS = (cv2.CAP_MSMF, cv2.CAP_DSHOW)
 
+# The largest preview() makes: big enough for any live view on screen, small
+# enough to draw quickly when the camera delivers 4K frames
+PREVIEW_MAX = (1280, 720)
+
+
+def _shrunk(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
+    """`frame` scaled down, keeping its shape, to fit max_w x max_h; the
+    frame itself when it already fits."""
+    h, w = frame.shape[:2]
+    scale = min(max_w / w, max_h / h)
+    if scale >= 1.0:
+        return frame
+    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))),
+                      interpolation=cv2.INTER_AREA)
+
+
 # Frame sizes a camera may offer; probe() finds which it really delivers
 SIZES = [(320, 240), (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 960),
          (1600, 1200), (1920, 1080), (2560, 1440), (3840, 2160)]
@@ -221,6 +237,7 @@ class CameraStream:
         self._height = height
         self._cap = None
         self._frame = None
+        self._preview = None
         self._frames_read = 0
         self._frame_lock = threading.Lock()
         self._running = False
@@ -264,9 +281,15 @@ class CameraStream:
         while self._running:
             self._apply_pending()
             ret, frame = self._cap.read()
-            if ret:
+            if ret and frame is not None:
+                # Shared with the live views uncopied (see peek()), so no
+                # one may draw on it; latest() gives a copy to change
+                frame.flags.writeable = False
+                preview = _shrunk(frame, *PREVIEW_MAX)
+                preview.flags.writeable = False
                 with self._frame_lock:
                     self._frame = frame
+                    self._preview = preview
                     self._frames_read += 1
                 consecutive_failures = 0
             else:
@@ -334,6 +357,19 @@ class CameraStream:
     def frames_read(self) -> int:
         """How many frames the device has delivered, to tell a new one from the last."""
         return self._frames_read
+
+    def peek(self) -> Optional[np.ndarray]:
+        """Most recent frame, not copied and read-only, for drawing on screen.
+        Copying a 4K frame takes about 30 ms; use latest() for one to change."""
+        with self._frame_lock:
+            return self._frame
+
+    def preview(self) -> Optional[np.ndarray]:
+        """Most recent frame at no more than PREVIEW_MAX, read-only, for a live
+        view that shows the whole picture. Made on the reader's thread, so the
+        window's thread does not shrink 4K frames itself."""
+        with self._frame_lock:
+            return self._preview
 
     def latest(self) -> Optional[np.ndarray]:
         """Most recent frame without waiting, or None if none captured yet."""
