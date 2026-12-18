@@ -6,9 +6,9 @@ Vision Settings page.
 Teach, tune and verify the template-matching models that gate production.
 
 The page is a thin shell over the vision engine (vision_engine/part_inspection,
-vision_engine/stripes and vision_engine/measurement): it never matches, judges or
-measures anything itself, so what an operator verifies here is exactly what the
-test cycle will do on the line.
+vision_engine/stripes, vision_engine/measurement and vision_engine/optical): it
+never matches, judges or measures anything itself, so what an operator verifies
+here is exactly what the test cycle will do on the line.
 
 It is built like the other consoles - handed a window or a panel to fill - and
 drawn in the shared palette from ui.py.
@@ -965,8 +965,10 @@ _ORPHAN = "!unmapped:"
 _TABS = (("cam1_stripes", "cam1", "stripes", "CAM1 - STRIPES"),
          ("cam1_obj", "cam1", "object", "CAM1 - OBJ"),
          ("cam1_measure", "cam1", "measure", "CAM1 - MEASURE"),
+         ("cam1_optical", "cam1", "optical", "CAM1 - OPTICAL"),
          ("cam2_stripes", "cam2", "stripes", "CAM2 - STRIPES"),
-         ("cam2_obj", "cam2", "object", "CAM2 - OBJ"))
+         ("cam2_obj", "cam2", "object", "CAM2 - OBJ"),
+         ("cam2_optical", "cam2", "optical", "CAM2 - OPTICAL"))
 
 # The tab last open, so the page reopens on it
 _last_tab = {"tab": _TABS[0][0]}
@@ -995,6 +997,7 @@ def render(parent):
     from vision_engine import camera as cam_io
     from vision_engine.stripes import stripe_check
     from vision_engine.measurement import measure_check
+    from vision_engine.optical import optical_check
 
     v_cfg = load_vision_config()
     alive = {"page": True}
@@ -1202,8 +1205,9 @@ def render(parent):
         tk.Frame(cb, bg=LINE, height=1).pack(fill="x", pady=(12, 10))
         ttk.Checkbutton(cb, text="Camera %s checks the parts" % number,
                         variable=check_vars[source]).pack(fill="x")
-        tk.Label(cb, text="All its checks: stripes, object and, on camera 1, the "
-                          "measurement. Saved as soon as it is clicked.",
+        tk.Label(cb, text="All its checks: stripes, object, the optical measurement "
+                          "and, on camera 1, the cable measurement. Saved as soon as it "
+                          "is clicked.",
                  bg=PANEL, fg=TXT_FAINT, font=(FONT, 10), anchor="w",
                  wraplength=265, justify="left").pack(fill="x", padx=(22, 0))
 
@@ -1928,7 +1932,214 @@ def render(parent):
         on_camera_changed[source].append(_refresh_measure)
         return _refresh_measure
 
-    builders = {"object": _object_page, "stripes": _stripe_page, "measure": _measure_page}
+    # ══ Optical measurement: the cap (A) and the foam (B) ═════════════════
+    def _optical_page(key, source):
+        number = source[-1]
+        check = optical_check.for_camera(source)
+        body = _page(key, "Camera %s measures the cable optically: A, the cap from its tip to "
+                          "the foam, and B, the foam's length, each against its limits." % number)
+
+        o_card = _card(body, "Optically Measured Parts",
+                       "each part number's cap, inspection area and limits, taught on camera %s"
+                       % number, icon="list")
+        o_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        op = o_card.body
+        o_toolbar = tk.Frame(op, bg=PANEL)
+        o_toolbar.pack(fill="x", pady=(0, 10))
+
+        o_wrap = tk.Frame(op, bg=PANEL)
+        o_wrap.pack(fill="both", expand=True)
+        o_cols = ("part", "a", "b", "side", "size", "taught", "status")
+        o_heads = {"part": ("PART NUMBER", 150, "w"), "a": ("A CAP (mm)", 140, "center"),
+                   "b": ("B FOAM (mm)", 140, "center"), "side": ("CAP AT", 80, "center"),
+                   "size": ("TAUGHT AT", 110, "center"), "taught": ("TAUGHT", 170, "center"),
+                   "status": ("STATUS", 150, "w")}
+        o_tree = ttk.Treeview(o_wrap, columns=o_cols, show="headings", selectmode="browse")
+        o_sb = ttk.Scrollbar(o_wrap, orient="vertical", command=o_tree.yview)
+        o_tree.configure(yscrollcommand=o_sb.set)
+        o_sb.pack(side="right", fill="y")
+        o_tree.pack(fill="both", expand=True)
+        for c in o_cols:
+            text, width, anchor = o_heads[c]
+            o_tree.heading(c, text=text)
+            o_tree.column(c, width=width, anchor=anchor, stretch=(c in ("part", "status")))
+        o_tree.tag_configure("ready", foreground=TXT)
+        o_tree.tag_configure("problem", foreground=WARN)
+        o_tree.tag_configure("empty", foreground=TXT_FAINT)
+
+        o_detail = tk.Frame(op, bg=PANEL, height=34)
+        o_detail.pack(fill="x", pady=(8, 0))
+        o_detail.pack_propagate(False)
+        o_detail_lbl = tk.Label(o_detail, text="", bg=PANEL, fg=TXT_FAINT,
+                                font=(FONT, 11), anchor="w")
+        o_detail_lbl.pack(side="left", fill="x", expand=True)
+
+        rail = _rail(body)
+
+        # ── Right rail: camera ─────────────────────────────────────────────
+        _camera_card(rail, source)
+
+        # ── Right rail: calibration ────────────────────────────────────────
+        oc_card = _card(rail, "Calibration", icon="gear")
+        oc_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        oc_value = _kv_row(oc_card.body, "mm per pixel", "—", mono=True)
+        oc_size = _kv_row(oc_card.body, "Set at", "—", mono=True)
+        oc_note = tk.Label(oc_card.body, text="", bg=PANEL, fg=TXT_FAINT, font=(FONT, 10),
+                           wraplength=265, justify="left", anchor="w")
+        oc_note.pack(fill="x", pady=(6, 0))
+        _btn(oc_card.body, "Calibrate…", BTN_NEUTRAL, icon="gear",
+             command=lambda: _o_calibrate()).pack(anchor="w", pady=(8, 0))
+
+        # ── Right rail: how it judges ──────────────────────────────────────
+        how_card = _card(rail, "How It Judges", icon="info")
+        how_card.pack(fill="x", padx=(0, 6), pady=(12, 0))
+        for line in ("Calibrate once: draw a box along the ruler lying beside the cable, at "
+                     "the cable's height, and give the length it spans or its marks' spacing.",
+                     "Each part has an inspection area around the whole cable, and a box "
+                     "drawn tightly around its cap from the tip. The cap is found by its "
+                     "shape, so the same cap in another colour is found too.",
+                     "A runs from the cap's tip to where the foam starts; B is the foam's "
+                     "length.",
+                     "OK when A and B are both within their limits. NG: either is out. "
+                     "ERROR: the cap or the foam couldn't be found or measured reliably.",
+                     "Calibrate again after moving or refocusing the camera, or changing its "
+                     "resolution; re-teach a part whose cap design changes."):
+            tk.Label(how_card.body, text="•  " + line, bg=PANEL, fg=TXT_DIM,
+                     font=(FONT, 10), wraplength=265, justify="left",
+                     anchor="w").pack(fill="x", pady=(0, 6))
+        tk.Frame(rail, bg=BG, height=12).pack(fill="x")
+
+        def _paint_o_scale(cam):
+            scale = check.load_scale()
+            if scale is None:
+                oc_value.config(text="Not calibrated", fg=WARN)
+                oc_size.config(text="—", fg=TXT_FAINT)
+                oc_note.config(text="Calibrate before teaching a part.", fg=WARN)
+                return
+            oc_value.config(text="%.4f" % scale["mm_per_px"], fg=TXT)
+            oc_size.config(text="%d x %d" % tuple(scale["frame_size"]), fg=TXT)
+            if cam["enabled"] and tuple(scale["frame_size"]) != (cam["width"], cam["height"]):
+                oc_note.config(text="Camera %s is now set to %d x %d — calibrate again."
+                                    % (number, cam["width"], cam["height"]), fg=WARN)
+                return
+            when = str(scale.get("created", "")).replace("T", " ")
+            if scale.get("method") == "ruler":
+                how = "From %d ruler marks %g mm apart" % (scale.get("ticks") or 0,
+                                                           scale["value_mm"])
+            else:
+                how = "From %g mm over %d px" % (scale["value_mm"], scale["length_px"])
+            oc_note.config(text="%s, %s." % (how, when), fg=TXT_FAINT)
+
+        def _o_status(model, cam):
+            """(status, tag, explanation) for one part's optical measurement."""
+            size = tuple(model.get("frame_size") or ())
+            scale = check.load_scale()
+            if scale is None:
+                return ("Not calibrated", "problem",
+                        "Camera %s is not calibrated — calibrate it before this part is "
+                        "measured on the line." % number)
+            if tuple(scale["frame_size"]) != size:
+                return ("Calibration differs", "problem",
+                        "Taught at %d x %d, but the calibration was made at %d x %d — "
+                        "calibrate again at %d x %d, or re-teach."
+                        % (size + tuple(scale["frame_size"]) + size))
+            if cam["enabled"] and size != (cam["width"], cam["height"]):
+                return ("Size differs", "problem",
+                        "Taught at %d x %d, but camera %s is set to %d x %d — re-teach it, "
+                        "or set camera %s back." % (size[0], size[1], number, cam["width"],
+                                                    cam["height"], number))
+            return ("Ready", "ready",
+                    "Run Test measures camera %s exactly as the test cycle does." % number)
+
+        def _o_selection():
+            sel = o_tree.selection()
+            return sel[0] if sel and sel[0] != "!none" else None
+
+        def _on_o_select(event=None):
+            pno = _o_selection()
+            for b in (btn_o_reteach, btn_o_test, btn_o_del):
+                _set_btn_enabled(b, pno is not None)
+            if pno is None:
+                o_detail_lbl.config(text="", fg=TXT_FAINT)
+                return
+            _, tag, why = _o_status(check.load_model(pno) or {}, _load_cam_cfg(source))
+            o_detail_lbl.config(text=why, fg=WARN if tag == "problem" else TXT_FAINT)
+
+        def _refresh_optical(select=None):
+            if not alive["page"]:
+                return
+            cam = _load_cam_cfg(source)
+            _paint_o_scale(cam)
+            remembered = select or _o_selection()
+            o_tree.delete(*o_tree.get_children())
+            for pno in check.taught_parts():
+                model = check.load_model(pno)
+                if model is None:
+                    continue
+                status, tag, _ = _o_status(model, cam)
+                a, b = optical_check.describe(model)
+                size = model.get("frame_size")
+                o_tree.insert("", "end", iid=pno, tags=(tag,), values=(
+                    pno, a, b, model.get("cap_side", "—"),
+                    "%d x %d" % tuple(size) if size else "—",
+                    str(model.get("created", "—")).replace("T", "  "),
+                    status))
+            if not o_tree.get_children():
+                o_tree.insert("", "end", iid="!none", tags=("empty",),
+                              values=("—", "", "No parts taught yet", "", "", "",
+                                      "Start with “Teach New Part”"))
+            if remembered and o_tree.exists(remembered):
+                o_tree.selection_set(remembered)
+                o_tree.see(remembered)
+            _on_o_select()
+
+        def _o_calibrate():
+            if _open_optical_scale(parent, check):
+                _refresh_optical()
+
+        def _o_teach(part_number=None):
+            saved = _open_optical_teach(parent, check, part_number)
+            if saved:
+                _refresh_optical(select=saved)
+
+        def _o_test():
+            pno = _o_selection()
+            if pno:
+                _open_optical_test(parent, check, pno)
+
+        def _o_delete():
+            pno = _o_selection()
+            if not pno or not messagebox.askyesno(
+                    "Delete Optical Measurement",
+                    "Delete camera %s's optical measurement for part “%s”?\n\n"
+                    "Camera %s will no longer measure this part's cap and foam on the line."
+                    % (number, pno, number),
+                    parent=parent):
+                return
+            check.delete_model(pno)
+            _refresh_optical()
+
+        btn_o_teach = _btn(o_toolbar, "Teach New Part", BTN_SUCCESS, icon="box",
+                           command=lambda: _o_teach(None), pady=7)
+        btn_o_teach.pack(side="left")
+        btn_o_reteach = _btn(o_toolbar, "Re-teach", BTN_NEUTRAL, icon="refresh",
+                             command=lambda: _o_teach(_o_selection()), pady=7)
+        btn_o_reteach.pack(side="left", padx=(8, 0))
+        btn_o_test = _btn(o_toolbar, "Run Test", BTN_PRIMARY, icon="play",
+                          command=_o_test, pady=7)
+        btn_o_test.pack(side="left", padx=(8, 0))
+        btn_o_del = _btn(o_toolbar, "Delete", BTN_DANGER, icon="alert",
+                         command=_o_delete, pady=7)
+        btn_o_del.pack(side="left", padx=(8, 0))
+        o_tree.bind("<<TreeviewSelect>>", _on_o_select)
+        o_tree.bind("<Double-1>", lambda e: _o_test())
+        o_tree.bind("<Delete>", lambda e: _o_delete())
+
+        on_camera_changed[source].append(_refresh_optical)
+        return _refresh_optical
+
+    builders = {"object": _object_page, "stripes": _stripe_page, "measure": _measure_page,
+                "optical": _optical_page}
     refreshes = [builders[kind](key, source) for key, source, kind, _ in _TABS]
 
     # ── Teardown ───────────────────────────────────────────────────────────
@@ -5128,6 +5339,764 @@ def _open_measure_test(parent, check, part_number):
             hint.config(text="The cable couldn't be measured — check it lies inside its "
                              "cable box, with the fitting at the taught end, and that the "
                              "light shows the foam pad clearly.", fg=WARN)
+        else:
+            hint.config(text="", fg=TXT_DIM)
+
+    def _pick_image():
+        if source["kind"] == "image":
+            source["kind"], source["image"], source["label"] = "camera", None, None
+            btn_source.configure(text="Test Image…")
+            _run()
+            return
+        path = filedialog.askopenfilename(
+            parent=win, title="Select Test Image",
+            filetypes=[("Image files", "*.png *.jpg *.jpeg *.bmp"), ("All files", "*.*")])
+        if not path:
+            return
+        img = _read_image(path)
+        if img is None:
+            messagebox.showerror("Test Image", "Could not read that image file.", parent=win)
+            return
+        source["kind"], source["image"], source["label"] = "image", img, os.path.basename(path)
+        btn_source.configure(text="Use " + check.name)
+        _run()
+
+    def _close():
+        alive["v"] = False
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    btn_rerun.configure(command=_run)
+    btn_source.configure(command=_pick_image)
+    btn_close.configure(command=_close)
+    win.protocol("WM_DELETE_WINDOW", _close)
+    win.bind("<Escape>", lambda e: _close())
+    _run()
+    parent.wait_window(win)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Optical measurement: calibration, teach and test
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# The two boxes of an optical teach, and how each is drawn while the other is edited
+_OPTICAL_BOXES = {"area": ("Inspection area", "AREA", OK_GREEN),
+                  "cap": ("Cap", "CAP", ui.ACCENT_FILL)}
+
+
+def _open_optical_scale(parent, check):
+    """Calibrate `check`'s camera (an optical_check.OpticalCheck) from a ruler
+    in the picture. Returns True if it was saved."""
+    if not _cv2_ok or not _pil_ok:
+        messagebox.showerror("Vision", "OpenCV and Pillow are required.", parent=parent)
+        return False
+    from vision_engine.optical import optical_check
+
+    cam = _load_cam_cfg(check.source)
+    cam_name = check.name.lower()
+    previous = check.load_scale()
+
+    win = _dialog(parent, "Calibrate Optical Measurement", 1120, 720)
+    _dialog_header(win, "Calibrate Optical Measurement — %s" % check.name,
+                   "Draw a box along the ruler lying beside the cable, at the cable's height.")
+    state = {"frame": None, "box": None, "found": None, "why": None}
+    result = {"saved": False}
+
+    foot_in = _dialog_footer(win)
+    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11), anchor="w")
+    checklist.pack(side="left")
+    btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
+    btn_save.pack(side="right")
+    btn_cancel = _btn(foot_in, "Cancel", BTN_NEUTRAL, font_size=12, pady=8)
+    btn_cancel.pack(side="right", padx=(0, 8))
+
+    body = tk.Frame(win, bg=BG)
+    body.pack(fill="both", expand=True, padx=14, pady=12)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    left = tk.Frame(body, bg=BG)
+    left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+    view, banner, bar, frame_lbl = _zoomable_view(left, lambda r, final: _box_changed(r, final))
+
+    rail_scroll = ui.scrollable(body, bg=BG)
+    rail_scroll.configure(width=340)
+    rail_scroll.grid(row=0, column=1, sticky="ns")
+    rail_scroll.grid_propagate(False)
+    rail = rail_scroll.body
+
+    s1, b1 = _step(rail, 1, "Ruler in view")
+    _rail_note(s1, "Lay the ruler flat beside the cable, at the same height as the cable, "
+                   "and capture it. A ruler higher or lower than the cable gives a wrong "
+                   "scale.")
+    s2, b2 = _step(rail, 2, "Mark the ruler")
+    method_var = tk.StringVar(value=previous["method"] if previous else "length")
+    ttk.Radiobutton(s2, text="Known length: the box spans a length I type",
+                    variable=method_var, value="length").pack(anchor="w")
+    ttk.Radiobutton(s2, text="Ruler marks: find the marks along the box",
+                    variable=method_var, value="ruler").pack(anchor="w", pady=(2, 6))
+    method_note = _rail_note(s2, "")
+    px_lbl = tk.Label(s2, text="—", bg=BG, fg=TXT_DIM, font=(MONO, 12, "bold"), anchor="w")
+    px_lbl.pack(fill="x", pady=(6, 0))
+    s3, b3 = _step(rail, 3, "Millimetres")
+    row = tk.Frame(s3, bg=BG)
+    row.pack(fill="x")
+    value_lbl = tk.Label(row, text="", bg=BG, fg=TXT_DIM, font=(FONT, 11))
+    value_lbl.pack(side="left")
+    mm_var = tk.StringVar(value=("%g" % previous["value_mm"]) if previous else "100")
+    ttk.Entry(row, textvariable=mm_var, width=8, font=(FONT, 12)).pack(side="left", padx=6)
+    tk.Label(row, text="mm", bg=BG, fg=TXT_DIM, font=(FONT, 11)).pack(side="left")
+    scale_lbl = tk.Label(s3, text="—", bg=BG, fg=TXT, font=(FONT, 16, "bold"), anchor="w")
+    scale_lbl.pack(fill="x", pady=(8, 0))
+    scale_note = _rail_note(s3, "")
+    if previous:
+        _rail_note(s3, "Now %.4f mm per pixel, set at %d x %d. Parts taught already keep "
+                       "their limits; check them with Run Test afterwards."
+                   % ((previous["mm_per_px"],) + tuple(previous["frame_size"])), WARN)
+
+    def _mm():
+        try:
+            v = float(mm_var.get().replace(",", "."))
+        except ValueError:
+            return None
+        return v if v > 0 else None
+
+    def _compute():
+        """Work out the scale from the box, as Save will."""
+        state["found"], state["why"] = None, None
+        view.set_outlines([])
+        if state["frame"] is None or state["box"] is None or _mm() is None:
+            return
+        try:
+            state["found"] = optical_check.compute_scale(state["frame"], state["box"],
+                                                         method_var.get(), _mm())
+        except ValueError as e:
+            state["why"] = str(e)
+            return
+        ticks = state["found"].get("tick_points")
+        if ticks:
+            (x0, y0), (x1, y1) = state["found"]["points"]
+            horizontal = abs(x1 - x0) >= abs(y1 - y0)
+            view.set_outlines([[(x, y - 6), (x, y + 6)] if horizontal else [(x - 6, y), (x + 6, y)]
+                               for x, y in ticks], OK_GREEN)
+
+    def _refresh(*_a):
+        ruler = method_var.get() == "ruler"
+        method_note.config(text=(
+            "Draw the box along the ruler's marks, over at least ten of them; give the "
+            "spacing of the finest marks, e.g. 1 mm. The marks found are shown."
+            if ruler else
+            "Draw a box whose long side runs from one ruler mark to another, e.g. 0 to "
+            "100 mm. Zoom in with the mouse wheel to put both ends exactly on the marks; "
+            "the longer the stretch, the better."))
+        value_lbl.config(text="Marks every" if ruler else "The box spans")
+        box, mm = state["box"], _mm()
+        length = max(box["width"], box["height"]) if box else None
+        px_lbl.config(text="%d px long" % length if box else "—")
+        found = state["found"]
+        if found:
+            scale_lbl.config(text="%.4f mm / px" % found["mm_per_px"], fg=TXT)
+            if found["ticks"]:
+                scale_note.config(text="%d marks found, %.2f px from even spacing."
+                                       % (found["ticks"], found["residual_px"]),
+                                  fg=WARN if found["residual_px"] > 0.5 else TXT_FAINT)
+            else:
+                scale_note.config(text="", fg=TXT_FAINT)
+        else:
+            scale_lbl.config(text="—", fg=TXT)
+            scale_note.config(text=state["why"] or "", fg=WARN)
+        gates = {"Ruler": state["frame"] is not None, "Box": box is not None,
+                 "Millimetres": mm is not None, "Scale": found is not None}
+        checklist.config(text="   ".join(("✓ " if ok else "○ ") + n for n, ok in gates.items()))
+        _set_btn_enabled(btn_save, all(gates.values()))
+        for badge, ok in zip((b1, b2, b3), (gates["Ruler"], gates["Box"],
+                                            gates["Millimetres"] and gates["Scale"])):
+            badge.config(bg=OK_GREEN if ok else ui.SUBTLE, fg=ui.TEXT_ON_DARK if ok else TXT)
+        if state["frame"] is None:
+            banner.config(text="Capture the ruler beside the cable")
+        elif box is None:
+            banner.config(text="Draw a box along the ruler")
+        elif mm is None:
+            banner.config(text="Type the millimetres")
+        elif found is None:
+            banner.config(text="No scale from this box — see the note on the right")
+        else:
+            banner.config(text="Check the box on the ruler, then Save")
+
+    def _update(*_a):
+        _compute()
+        _refresh()
+
+    def _box_changed(roi, final=True):
+        state["box"] = roi
+        if final:
+            _update()
+
+    def _on_frame(frames, label):
+        state["frame"] = frames[0]
+        h, w = frames[0].shape[:2]
+        if state["box"] is None and previous and tuple(previous["frame_size"]) == (w, h):
+            view.set_roi(previous["box"], notify=False)
+            state["box"] = dict(previous["box"])
+        _update()
+
+    source = _FrameSource(win, view, bar, frame_lbl, cam, cam_name, _on_frame)
+
+    def _save():
+        if state["frame"] is None or state["box"] is None or _mm() is None or not state["found"]:
+            return
+        if not _size_mismatch_ok(win, cam, cam_name, state["frame"]):
+            return
+        try:
+            check.save_scale(state["frame"], state["box"], method_var.get(), _mm())
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Save Failed", str(e), parent=win)
+            return
+        result["saved"] = True
+        _close()
+
+    def _close():
+        source.close()
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    mm_var.trace_add("write", _update)
+    method_var.trace_add("write", _update)
+    btn_save.configure(command=_save)
+    btn_cancel.configure(command=_close)
+    win.protocol("WM_DELETE_WINDOW", _close)
+    win.bind("<Escape>", lambda e: _close())
+    _refresh()
+    parent.wait_window(win)
+    return result["saved"]
+
+
+def _open_optical_teach(parent, check, part_number=None):
+    """Teach or re-teach one part's optical measurement on `check`'s camera
+    (an optical_check.OpticalCheck). Returns the saved part number, or None."""
+    if not _cv2_ok or not _pil_ok:
+        messagebox.showerror("Vision", "OpenCV and Pillow are required to teach a part.",
+                             parent=parent)
+        return None
+    from vision_engine.optical import optical_check
+    if check.load_scale() is None:
+        messagebox.showinfo("Teach Optical Measurement",
+                            "%s is not calibrated yet.\n\nCalibrate it first, with the ruler "
+                            "beside the cable." % check.name, parent=parent)
+        return None
+
+    cam = _load_cam_cfg(check.source)
+    cam_name = check.name.lower()
+    existing_parts = set(check.taught_parts())
+    reteach = part_number is not None
+    previous = check.load_model(part_number) if reteach else None
+
+    win = _dialog(parent, "Teach Optical Measurement", 1180, 800)
+    _dialog_header(
+        win, "Re-teach optical measurement — “%s”" % part_number if reteach
+        else "Teach Optical Measurement",
+        "Capture a good part on %s, draw its inspection area and its cap, and type the "
+        "limits from the drawing." % cam_name)
+
+    alive = {"v": True}
+    # The frames being taught from, the two boxes, which is being drawn, and
+    # the last measurement
+    state = {"frames": None, "area": None, "cap": None, "mode": "area", "result": None,
+             "why": None, "busy": False, "seq": 0}
+    out = {"saved": None}
+
+    foot_in = _dialog_footer(win)
+    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 10), anchor="w")
+    checklist.pack(side="left")
+    btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
+    btn_save.pack(side="right")
+    btn_cancel = _btn(foot_in, "Cancel", BTN_NEUTRAL, font_size=12, pady=8)
+    btn_cancel.pack(side="right", padx=(0, 8))
+
+    body = tk.Frame(win, bg=BG)
+    body.pack(fill="both", expand=True, padx=14, pady=12)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    left = tk.Frame(body, bg=BG)
+    left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+    view, banner, bar, frame_lbl = _zoomable_view(left, lambda r, final: _box_changed(r, final))
+
+    rail_scroll = ui.scrollable(body, bg=BG)
+    rail_scroll.configure(width=360)
+    rail_scroll.grid(row=0, column=1, sticky="ns")
+    rail_scroll.grid_propagate(False)
+    rail = rail_scroll.body
+
+    s1, b1 = _step(rail, 1, "Part number")
+    # The model master is fetched while the dialog is already open (see the end)
+    ent_pno = _PnoField(s1, None, loading=True)
+    ent_pno.pack(fill="x", ipady=5)
+    pno_note = _rail_note(s1, "")
+    master_note = _rail_note(s1, "Loading part numbers from the model master…")
+    if reteach:
+        ent_pno.set(part_number)
+        ent_pno.lock()
+        pno_note.config(text="Saving replaces this part's optical measurement.", fg=WARN)
+    else:
+        ent_pno.focus_set()
+
+    def _master_loaded(master_parts):
+        if not alive["v"]:
+            return
+        if master_parts is None:
+            master_note.config(text="Could not reach the model master — a typed value "
+                                    "won't be checked against it.", fg=WARN)
+        else:
+            master_note.pack_forget()
+        _refresh()
+
+    s2, b2 = _step(rail, 2, "Good part")
+    _rail_note(s2, "Put a good part in the fixture and capture it, or import a photo "
+                   "taken by %s." % cam_name)
+
+    s3, b3 = _step(rail, 3, "Inspection area")
+    _rail_note(s3, "Draw a box around the whole cable, from before the cap to well past "
+                   "the foam, with the conduit visible after the foam. Leave out what "
+                   "isn't the cable where you can.")
+    btn_area = _btn(s3, "Draw the inspection area", BTN_NEUTRAL, pady=4,
+                    command=lambda: _set_mode("area"))
+    btn_area.pack(anchor="w", pady=(6, 0))
+
+    s4, b4 = _step(rail, 4, "Cap")
+    _rail_note(s4, "Draw a box tightly around the cap, starting exactly at its tip and "
+                   "ending where the cap ends. Zoom in with the mouse wheel to place it.")
+    btn_cap = _btn(s4, "Draw the cap box", BTN_NEUTRAL, pady=4,
+                   command=lambda: _set_mode("cap"))
+    btn_cap.pack(anchor="w", pady=(6, 0))
+    side_row = tk.Frame(s4, bg=BG)
+    side_row.pack(fill="x", pady=(8, 0))
+    tk.Label(side_row, text="Cap at the", bg=BG, fg=TXT_DIM,
+             font=(FONT, 11)).pack(side="left")
+    side_var = tk.StringVar(value=previous["cap_side"] if previous else "left")
+    ttk.Combobox(side_row, textvariable=side_var, state="readonly",
+                 values=list(optical_check.SIDES), width=8,
+                 font=(FONT, 11)).pack(side="left", padx=6)
+    tk.Label(side_row, text="end", bg=BG, fg=TXT_DIM, font=(FONT, 11)).pack(side="left")
+    cap_note = _rail_note(s4, "")
+
+    s5, b5 = _step(rail, 5, "Limits (mm)")
+    _rail_note(s5, "From the part's drawing, not from what the camera measures.")
+    grid = tk.Frame(s5, bg=BG)
+    grid.pack(fill="x", pady=(6, 0))
+    for c, text in enumerate(("", "Minimum", "Maximum")):
+        tk.Label(grid, text=text, bg=BG, fg=TXT_DIM, font=(FONT, 10)).grid(
+            row=0, column=c, sticky="w", padx=(0, 6))
+    lim_vars = {}
+    prev_lim = previous["limits"] if previous else {}
+    for r, (key, label) in enumerate((("a", "A  cap"), ("b", "B  foam")), start=1):
+        tk.Label(grid, text=label, bg=BG, fg=TXT, font=(FONT, 12, "bold")).grid(
+            row=r, column=0, sticky="w", padx=(0, 6), pady=2)
+        for c, end in enumerate(("min", "max"), start=1):
+            k = "%s_%s" % (key, end)
+            var = tk.StringVar(value=("%g" % prev_lim[k]) if k in prev_lim else "")
+            ttk.Entry(grid, textvariable=var, width=8, font=(FONT, 11)).grid(
+                row=r, column=c, sticky="w", padx=(0, 6), pady=2)
+            lim_vars[k] = var
+    lim_note = _rail_note(s5, "")
+
+    s6, b6 = _step(rail, 6, "Measured on this part")
+    meas_a = tk.Label(s6, text="A  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
+    meas_a.pack(fill="x")
+    meas_b = tk.Label(s6, text="B  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
+    meas_b.pack(fill="x")
+    meas_note = _rail_note(s6, "")
+
+    # ── Behaviour ──────────────────────────────────────────────────────────
+
+    def _limits():
+        """The limits typed, as a dict of floats, or None if any is missing or
+        they don't make sense (see lim_note)."""
+        vals = {}
+        for k, var in lim_vars.items():
+            try:
+                vals[k] = float(var.get().replace(",", "."))
+            except ValueError:
+                return None
+        return None if optical_check.check_limits(vals) else vals
+
+    def _limits_why():
+        if any(not v.get().strip() for v in lim_vars.values()):
+            return ""
+        vals = {}
+        for k, var in lim_vars.items():
+            try:
+                vals[k] = float(var.get().replace(",", "."))
+            except ValueError:
+                return "Type the limits as numbers."
+        return optical_check.check_limits(vals) or ""
+
+    def _cap_inside():
+        return (state["area"] is not None and state["cap"] is not None
+                and optical_check.box_inside(state["cap"], state["area"]))
+
+    def _set_mode(mode):
+        """Edit the inspection area or the cap box; the other is shown dashed."""
+        state["mode"] = mode
+        other = "cap" if mode == "area" else "area"
+        _, label, colour = _OPTICAL_BOXES[other]
+        view.set_frames([(state[other], colour, label)] if state[other] else [])
+        view.set_accent(_OPTICAL_BOXES[mode][2])
+        view.set_roi(state[mode], notify=False)
+        for b, m in ((btn_area, "area"), (btn_cap, "cap")):
+            b.configure(text=("●  Drawing the %s" if m == mode else "Draw the %s")
+                        % ("inspection area" if m == "area" else "cap box"))
+        _refresh()
+
+    def _within(value, lo, hi):
+        return lo <= value <= hi
+
+    def _paint_measured():
+        res = state["result"]
+        lim = _limits()
+        if state["busy"]:
+            meas_note.config(text="Measuring…", fg=TXT_DIM)
+            return
+        if res is None:
+            for lbl, n in ((meas_a, "A"), (meas_b, "B")):
+                lbl.config(text="%s  —" % n, fg=TXT_DIM)
+            meas_note.config(text=state["why"] or
+                             "Measured as soon as the inspection area and the cap are drawn.",
+                             fg=WARN if state["why"] else TXT_FAINT)
+            return
+        if res.judgement == "ERROR":
+            for lbl, n in ((meas_a, "A"), (meas_b, "B")):
+                lbl.config(text="%s  —" % n, fg=WARN)
+            meas_note.config(text=res.error or "Could not measure", fg=WARN)
+            return
+        bad = []
+        for lbl, n, value in ((meas_a, "A", res.a_mm), (meas_b, "B", res.b_mm)):
+            k = n.lower()
+            ok = None if lim is None else _within(value, lim[k + "_min"], lim[k + "_max"])
+            lbl.config(text="%s  %.2f mm" % (n, value),
+                       fg=TXT if ok is None else OK_GREEN if ok else NG_RED)
+            if ok is False:
+                bad.append(n)
+        if lim is None:
+            meas_note.config(text="Type the limits to judge it.", fg=TXT_FAINT)
+        elif bad:
+            meas_note.config(text="%s outside the limits: this good part would fail. Check "
+                                  "the cap box, the cap's end and the calibration."
+                                  % " and ".join(bad), fg=NG_RED)
+        else:
+            meas_note.config(text="Within the limits (%d ms)." % res.processing_time_ms,
+                             fg=OK_GREEN)
+
+    def _gates():
+        res = state["result"]
+        return {
+            "Part number": bool(ent_pno.get().strip()),
+            "Good part": state["frames"] is not None,
+            "Area": state["area"] is not None,
+            "Cap": _cap_inside(),
+            "Limits": _limits() is not None,
+            "Measured": res is not None and res.judgement != "ERROR" and not state["busy"],
+        }
+
+    def _refresh(*_a):
+        if not alive["v"]:
+            return
+        gates = _gates()
+        checklist.config(text="  ".join(("✓ " if ok else "○ ") + n for n, ok in gates.items()))
+        _set_btn_enabled(btn_save, all(gates.values()))
+        for badge, ok in zip((b1, b2, b3, b4, b5, b6), gates.values()):
+            badge.config(bg=OK_GREEN if ok else ui.SUBTLE, fg=ui.TEXT_ON_DARK if ok else TXT)
+        if not reteach:
+            pno = ent_pno.get().strip()
+            if pno and pno in existing_parts:
+                pno_note.config(text="“%s” already has an optical measurement — saving "
+                                     "replaces it." % pno, fg=WARN)
+            else:
+                pno_note.config(text="", fg=TXT_FAINT)
+        if state["cap"] is not None and state["area"] is not None and not _cap_inside():
+            cap_note.config(text="The cap box must lie inside the inspection area.", fg=WARN)
+        else:
+            cap_note.config(text="", fg=TXT_FAINT)
+        lim_note.config(text=_limits_why(), fg=WARN)
+        if state["frames"] is None:
+            banner.config(text="Capture a good part")
+        elif state["mode"] == "area" and state["area"] is None:
+            banner.config(text="Draw the inspection area around the whole cable")
+        elif state["mode"] == "cap" and state["cap"] is None:
+            banner.config(text="Draw the cap box: tightly around the cap, from its tip")
+        elif not gates["Area"] or not gates["Cap"]:
+            banner.config(text="Draw the %s too" % ("inspection area" if not gates["Area"]
+                                                    else "cap box inside the inspection area"))
+        elif not gates["Limits"]:
+            banner.config(text="Type A's and B's minimum and maximum")
+        elif not gates["Measured"]:
+            banner.config(text="Measuring…" if state["busy"] else
+                          "Not measured — adjust the boxes or the cap's end")
+        else:
+            banner.config(text="Check P1, P2 and P3 on the picture, then Save")
+        _paint_measured()
+
+    def _show_measured(result):
+        state["result"] = result
+        frame = state["frames"][0] if state["frames"] else None
+        if frame is not None:
+            drawn = result.draw() if result is not None else None
+            view.set_image(drawn if drawn is not None else frame)
+        _refresh()
+
+    def _measure():
+        """Measure the frames with the boxes drawn, on a worker thread."""
+        state["seq"] += 1
+        seq = state["seq"]
+        state["why"] = None
+        if state["frames"] is None or not _cap_inside():
+            state["busy"] = False
+            _show_measured(None)
+            return
+        state["busy"] = True
+        state["result"] = None
+        frames, area, cap_box = state["frames"], dict(state["area"]), dict(state["cap"])
+        side, limits = side_var.get(), _limits()
+        res = {}
+
+        def _work():
+            try:
+                cap = check.cap_entry(frames, cap_box)
+            except ValueError as e:
+                res["why"] = str(e)
+                return
+            res["r"] = check.measure(frames, area, side, cap, limits)
+
+        worker = threading.Thread(target=_work, daemon=True)
+        worker.start()
+
+        def _wait():
+            if not alive["v"]:
+                return
+            if worker.is_alive():
+                win.after(60, _wait)
+                return
+            if seq != state["seq"]:
+                return      # a newer measurement is on its way
+            state["busy"] = False
+            state["why"] = res.get("why")
+            _show_measured(res.get("r"))
+
+        _refresh()
+        _wait()
+
+    def _box_changed(roi, final=True):
+        mode = state["mode"]
+        state[mode] = roi
+        if final:
+            if mode == "area" and roi is not None and state["cap"] is None:
+                _set_mode("cap")        # the cap is drawn next
+            _measure()
+
+    def _on_frame(frames, label):
+        state["frames"] = frames
+        h, w = frames[0].shape[:2]
+        if (state["area"] is None and state["cap"] is None and previous
+                and tuple(previous["frame_size"]) == (w, h)):
+            state["area"], state["cap"] = dict(previous["roi"]), dict(previous["cap_box"])
+            _set_mode(state["mode"])
+        _measure()
+
+    source = _FrameSource(win, view, bar, frame_lbl, cam, cam_name, _on_frame,
+                          frames=optical_check.FRAMES)
+
+    def _save():
+        if not all(_gates().values()):
+            return
+        pno = ent_pno.get().strip()
+        if not reteach and pno in existing_parts and not messagebox.askyesno(
+                "Replace Optical Measurement",
+                "“%s” already has an optical measurement.\n\nReplace it?" % pno, parent=win):
+            return
+        lim = _limits()
+        res = state["result"]
+        out_of = [n for n, v in (("A", res.a_mm), ("B", res.b_mm))
+                  if not _within(v, lim[n.lower() + "_min"], lim[n.lower() + "_max"])]
+        if out_of and not messagebox.askyesno(
+                "Outside Limits",
+                "This good part measures %s outside the limits typed.\n\nEvery part like it "
+                "will fail on the line. Save anyway?" % " and ".join(out_of), parent=win):
+            return
+        if not _size_mismatch_ok(win, cam, cam_name, state["frames"][0]):
+            return
+        win.config(cursor="watch")
+        win.update_idletasks()
+        try:
+            check.teach(pno, state["frames"], state["area"], state["cap"], side_var.get(), lim)
+        except (ValueError, OSError) as e:
+            win.config(cursor="")
+            messagebox.showerror("Save Failed", str(e), parent=win)
+            return
+        out["saved"] = pno
+        _close()
+
+    def _close():
+        alive["v"] = False
+        source.close()
+        try:
+            win.grab_release()
+        except Exception:
+            pass
+        win.destroy()
+
+    for var in lim_vars.values():
+        var.trace_add("write", lambda *_a: _measure())
+    side_var.trace_add("write", lambda *_a: _measure())
+    ent_pno.bind("<KeyRelease>", _refresh)
+    btn_save.configure(command=_save)
+    btn_cancel.configure(command=_close)
+    win.protocol("WM_DELETE_WINDOW", _close)
+    win.bind("<Escape>", lambda e: _close())
+    _set_mode("area")
+    ent_pno.load_in_background(win, _master_loaded)
+    parent.wait_window(win)
+    return out["saved"]
+
+
+def _open_optical_test(parent, check, part_number):
+    """Run the production optical measurement on `check`'s camera, or on a still image."""
+    win = _dialog(parent, "Optical Measurement Test", 900, 660)
+    _dialog_header(win, "Optical Measurement Test — %s" % part_number,
+                   "Runs the same optical measurement the test cycle uses — on %s, or a "
+                   "still image you supply." % check.name.lower())
+    foot_in = _dialog_footer(win)
+
+    verdict = tk.Frame(win, bg=ui.SUBTLE, height=54)
+    verdict.pack(fill="x")
+    verdict.pack_propagate(False)
+    verdict_lbl = tk.Label(verdict, text="RUNNING…", bg=ui.SUBTLE, fg=TXT_DIM,
+                           font=(FONT, 22, "bold"))
+    verdict_lbl.pack(side="left", padx=18)
+    verdict_note = tk.Label(verdict, text="", bg=ui.SUBTLE, fg=TXT_DIM,
+                            font=(FONT, 11), anchor="e", justify="right", wraplength=520)
+    verdict_note.pack(side="right", padx=18)
+
+    body = tk.Frame(win, bg=BG)
+    body.pack(fill="both", expand=True, padx=14, pady=12)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    view_wrap = tk.Frame(body, bg=LINE)
+    view_wrap.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+    view = RoiView(view_wrap, editable=False, zoomable=True)
+    view.pack(fill="both", expand=True, padx=1, pady=1)
+    view.set_placeholder("Capturing…")
+
+    rail = tk.Frame(body, bg=BG, width=260)
+    rail.grid(row=0, column=1, sticky="ns")
+    rail.pack_propagate(False)
+    metrics = _card(rail, "Result", icon="chart")
+    metrics.pack(fill="x")
+    mb = metrics.body
+    m_source = _kv_row(mb, "Source", check.name)
+    m_a = _kv_row(mb, "A  cap", "—", mono=True)
+    m_a_lim = _kv_row(mb, "A limits", "—", mono=True)
+    m_b = _kv_row(mb, "B  foam", "—", mono=True)
+    m_b_lim = _kv_row(mb, "B limits", "—", mono=True)
+    m_time = _kv_row(mb, "Time", "—", mono=True)
+    hint = tk.Label(rail, text="", bg=BG, fg=TXT_DIM, font=(FONT, 10),
+                    wraplength=240, justify="left", anchor="w")
+    hint.pack(fill="x", pady=(12, 0))
+
+    btn_close = _btn(foot_in, "Close", BTN_NEUTRAL, font_size=12, pady=8)
+    btn_close.pack(side="right")
+    btn_rerun = _btn(foot_in, "Run Again", BTN_PRIMARY, font_size=12, pady=8, icon="refresh")
+    btn_rerun.pack(side="right", padx=(0, 8))
+    btn_source = _btn(foot_in, "Test Image…", BTN_NEUTRAL, font_size=12, pady=8,
+                      icon="document")
+    btn_source.pack(side="right", padx=(0, 8))
+
+    alive = {"v": True}
+    source = {"kind": "camera", "image": None, "label": None}
+    busy = {"v": False}
+    pending = {"v": False}
+
+    def _paint_verdict(fill):
+        verdict.config(bg=fill)
+        for w_ in (verdict_lbl, verdict_note):
+            w_.config(bg=fill)
+
+    def _run():
+        if not alive["v"]:
+            return
+        if busy["v"]:
+            pending["v"] = True
+            return
+        busy["v"] = True
+        verdict_lbl.config(text="RUNNING…", fg=TXT_DIM)
+        verdict_note.config(text="")
+        _paint_verdict(ui.SUBTLE)
+        _set_btn_enabled(btn_rerun, False)
+        frame = source["image"] if source["kind"] == "image" else None
+        out = {}
+
+        def _work():
+            try:
+                out["result"] = check.inspect(part_number, frame=frame)
+            except Exception as e:
+                out["error"] = e
+
+        worker = threading.Thread(target=_work, daemon=True)
+        worker.start()
+
+        def _wait():
+            if not alive["v"]:
+                return
+            if worker.is_alive():
+                win.after(80, _wait)
+                return
+            busy["v"] = False
+            if pending["v"]:
+                pending["v"] = False
+                _run()
+                return
+            _set_btn_enabled(btn_rerun, True)
+            if "error" in out:
+                verdict_lbl.config(text="ERROR", fg=WARN)
+                verdict_note.config(text=str(out["error"]), fg=WARN)
+                _paint_verdict(ui.ROW_BAND)
+                return
+            _show(out["result"])
+
+        _wait()
+
+    def _show(result):
+        color = _VERDICT_INK.get(result.judgement, TXT_DIM)
+        _paint_verdict(_VERDICT_FILL.get(result.judgement, ui.SUBTLE))
+        verdict_lbl.config(text="PASS" if result.judgement == "OK" else result.judgement,
+                           fg=color)
+        verdict_note.config(text=result.error or "A and B within their limits", fg=color)
+        m_source.config(text=check.name if source["kind"] == "camera" else source["label"])
+        for lbl, value, ok in ((m_a, result.a_mm, result.a_ok), (m_b, result.b_mm, result.b_ok)):
+            lbl.config(text="—" if value is None else "%.2f mm" % value,
+                       fg=TXT if ok is None else OK_GREEN if ok else NG_RED)
+        for lbl, lim in ((m_a_lim, result.a_limits), (m_b_lim, result.b_limits)):
+            lbl.config(text="—" if lim is None else "%.2f – %.2f" % lim, fg=TXT)
+        m_time.config(text="%d ms" % result.processing_time_ms, fg=TXT)
+        drawn = result.draw_full()
+        if drawn is not None:
+            view.set_image(drawn)
+            view.set_hint("A: cap tip to foam start  ·  B: foam length")
+        else:
+            view.set_image(None)
+            view.set_placeholder(result.error or "No frame captured")
+        if result.judgement == "NG":
+            hint.config(text="If this part is good, check that it lies where it was taught "
+                             "and that the camera hasn't moved, then calibrate again or "
+                             "re-teach it.", fg=WARN)
+        elif result.judgement == "ERROR":
+            hint.config(text="The cable couldn't be measured — check it lies inside its "
+                             "inspection area with the cap at the taught end, that the cap "
+                             "is the taught design, and that the light shows the foam "
+                             "clearly.", fg=WARN)
         else:
             hint.config(text="", fg=TXT_DIM)
 

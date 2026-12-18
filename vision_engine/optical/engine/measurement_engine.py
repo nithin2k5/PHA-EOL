@@ -1,0 +1,324 @@
+"""Inspection pipeline: image -> boundaries P1, P2, P3 -> lengths A, B -> verdict.
+
+The engine is GUI-independent; camera frames and uploaded files go through
+the same ``inspect`` call. It never raises for a bad image or a failed
+detection: it returns an INVALID result that says why, and it never reports
+a length it could not measure.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import Enum
+
+import numpy as np
+
+from .boundary_detector import compute_profiles
+from .calibration import CalibrationData, CalibrationError
+from .cap_detector import cap_from_match, detect_cap
+from .cap_reference import CapReference, CapSearch
+from .component_detector import Axis, ComponentDetector, DetectionError
+from .config import AppSettings, ToleranceSettings
+from .foam_detector import analyse_foam, first_after
+from .image_processor import ImageProcessor, roi_to_pixels, to_bgr
+from .image_validator import check_image_size, check_quality, validate_boundaries
+
+
+log = logging.getLogger(__name__)
+
+
+class Status(str, Enum):
+    PASS = "PASS"
+    FAIL = "FAIL"
+    INVALID = "INVALID"
+
+
+@dataclass
+class InspectionResult:
+    timestamp: datetime
+    source: str
+    image: np.ndarray | None  # corrected image; all coordinates refer to it
+    overall: Status = Status.INVALID
+    cap_status: Status = Status.INVALID
+    foam_status: Status = Status.INVALID
+    cap_mm: float | None = None
+    foam_mm: float | None = None
+    cap_px: float | None = None
+    foam_px: float | None = None
+    points: dict[str, tuple[float, float]] | None = None  # P1, P2, P3 in image px
+    accepted: bool = False  # points passed validation
+    axis: Axis | None = None
+    marker_half_px: float = 20.0
+    confidence: float = 0.0
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    calibration_id: str | None = None
+    mm_per_pixel: float | None = None
+    limits: ToleranceSettings = field(default_factory=ToleranceSettings)
+    manual: bool = False
+    roi_px: tuple[int, int, int, int] | None = None
+    details: dict = field(default_factory=dict)
+    record_id: int | None = None
+    image_path: str | None = None
+    annotated_path: str | None = None
+
+    @property
+    def message(self) -> str:
+        if self.errors:
+            return self.errors[0]
+        return self.warnings[0] if self.warnings else ""
+
+
+def classify(value: float | None, lo: float | None, hi: float | None) -> Status:
+    if value is None or lo is None or hi is None:
+        return Status.INVALID
+    return Status.PASS if lo <= value <= hi else Status.FAIL
+
+
+class MeasurementEngine:
+    def __init__(self, settings: AppSettings, calibration: CalibrationData):
+        self.settings = settings
+        self.calibration = calibration
+        self.cfg = settings.detection
+        self.processor = ImageProcessor(settings.detection, calibration)
+        self.detector = ComponentDetector(settings.detection)
+
+    # ------------------------------------------------------------ pipeline
+    def inspect(self, image: np.ndarray, source: str = "") -> InspectionResult:
+        res = InspectionResult(datetime.now(), source, None,
+                               limits=copy.deepcopy(self.settings.tolerances),
+                               calibration_id=self.calibration.calibration_id,
+                               mm_per_pixel=self.calibration.mm_per_pixel)
+        if image is None or image.size == 0:
+            res.errors.append("Empty image.")
+            return res
+        err = check_image_size(image)
+        if err:
+            res.image = to_bgr(image)
+            res.errors.append(err)
+            return res
+        try:
+            prep = self.processor.prepare(image)
+        except CalibrationError as e:
+            res.image = to_bgr(image)
+            res.errors.append(str(e))
+            return res
+        res.image = prep.corrected
+        w, h = prep.size
+        roi = roi_to_pixels(self.cfg.roi, w, h)
+        res.roi_px = roi
+        try:
+            self._detect(prep, roi, res)
+        except DetectionError as e:
+            res.errors.append(str(e))
+        except Exception as e:  # never let one bad image stop the line
+            log.exception("Unexpected error while inspecting %s", source)
+            res.points, res.accepted = None, False
+            res.errors.append(f"Internal processing error ({type(e).__name__}): {e}")
+        self._finish(res)
+        return res
+
+    def _detect(self, prep, roi, res: InspectionResult) -> None:
+        cfg = self.cfg
+        refs = CapReference.all_from_settings(cfg)
+        if not refs:
+            self._detect_with(prep, roi, res, None)
+            return
+        search = CapSearch(prep.corrected, roi, cfg)
+        matches, last_err = [], None
+        for ref in refs:
+            try:
+                matches.append(search.find(ref))
+            except DetectionError as e:
+                last_err = e
+        if not matches:
+            raise last_err
+        matches.sort(key=lambda m: m.score, reverse=True)
+        best = matches[0]
+        res.details.update(cap_match_score=best.score, cap_match_corners=best.corners)
+        good = [m for m in matches if m.score >= cfg.cap_match_min]
+        if not good:
+            which = "the taught cap" if len(refs) == 1 else f"any of the {len(refs)} taught caps"
+            raise DetectionError(
+                f"Cap not found: the best match to {which} is {best.score:.0%} "
+                f"(minimum {cfg.cap_match_min:.0%}). Check that the cap is inside the ROI and visible; "
+                "teach this cap (Calibration > Cap) if it is a new cap design or the camera or zoom changed.")
+        # Matches in order of score: the first from which a cap thicker than
+        # the conduit and a foam after it can be measured. A taught cap of
+        # another design (or zoom) can fit a foam end or a fixture well.
+        for m in good:
+            details, warnings = dict(res.details), list(res.warnings)
+            res.details.update(cap_match_score=m.score, cap_match_corners=m.corners)
+            try:
+                self._detect_with(prep, roi, res, m)
+                return
+            except DetectionError as e:
+                last_err = e
+                res.details, res.warnings, res.axis, res.points = details, warnings, None, None
+        raise last_err
+
+    def _detect_with(self, prep, roi, res: InspectionResult, match) -> None:
+        cfg = self.cfg
+        ax = self.detector.find_axis(prep.enhanced, roi, None if match is None else (match.tip, match.tail))
+        axis = ax.axis
+        res.axis = axis
+        res.details.update(tilt_deg=ax.tilt_deg, axis_support=ax.support)
+        prof = compute_profiles(prep.enhanced, prep.lab, axis, cfg, linear=prep.gray)
+        q = check_quality(prof, cfg)
+        res.details.update(edge_width_px=q.edge_width_px, saturated_fraction=q.saturated_fraction)
+        res.warnings.extend(q.warnings)
+        if q.errors:
+            # Blur or exposure make every boundary unreliable: report that, not
+            # whatever detection step would fail next.
+            raise DetectionError(" ".join(q.errors))
+        s_tip = s_tail = None
+        if match is not None:
+            s_tip, s_tail = axis.project(match.tip)[0], axis.project(match.tail)[0]
+        foam = analyse_foam(prof, cfg, s_tail)
+        w_base = foam.conduit_half_width
+        res.marker_half_px = float(max(15.0, 4.0 * w_base))
+        res.details.update(conduit_half_width_px=w_base, profiles=prof, foam_score=foam.score,
+                           foam_threshold=foam.threshold)
+        if not foam.candidates:
+            raise DetectionError("Foam section not found completely inside the region of interest. "
+                                 "Check the ROI, lighting and the foam detection settings.")
+        cap = cand = None
+        last_err: DetectionError | None = None
+        expected = self._expected_cap_px()
+        if match is not None:
+            # The measured foam is the first one after the cap.
+            cand = first_after(foam.candidates, s_tail, w_base)
+            if cand is None:
+                raise DetectionError("No foam found after the cap inside the region of interest.")
+            cap = cap_from_match(prof, s_tip, s_tail, cand.start, w_base, cfg, expected)
+        for c in ([] if match is not None else foam.candidates):
+            try:
+                cap = detect_cap(prof, c.start, w_base, cfg, expected)
+                cand = c
+                break
+            except DetectionError as e:
+                last_err = e
+        if cap is None:
+            raise last_err or DetectionError("Cap not found.")
+
+        s1, s2, s3 = cap.start, cand.start, cand.end
+        res.points = {k: tuple(axis.point(s)) for k, s in (("P1", s1), ("P2", s2), ("P3", s3))}
+        res.details.update(s=(s1, s2, s3), cap_thick_section=cap.thick_section, cap_method=cap.method)
+        if cap.plausible is False:
+            res.warnings.append("No cap edge was found at a position consistent with the cap limits; "
+                                "verify P1.")
+        errors = validate_boundaries(s1, s2, s3, len(prof.half_width), cfg)
+        if cap.tip_ambiguous:
+            errors.append("The cap tip is not clearly visible (low contrast against the background): "
+                          "the cap may extend beyond the detected P1. Improve lighting or set P1 manually.")
+
+        ok = prof.valid & ~np.isnan(prof.half_width)
+        lo, hi = int(np.ceil(s1)), int(np.floor(s3))
+        visible = float(prof.present[lo:hi].mean()) if hi > lo else 0.0
+        if cap.hidden_fraction > cfg.max_occlusion_fraction:
+            errors.append(f"{cap.hidden_fraction:.0%} of the cap section is hidden or has no contrast "
+                          f"(limit {cfg.max_occlusion_fraction:.0%}): the part may be obstructed.")
+        foam_vis = float(prof.present[int(np.ceil(s2)):hi].mean()) if hi > s2 else 0.0
+        if 1.0 - foam_vis > cfg.max_occlusion_fraction:
+            errors.append(f"{1 - foam_vis:.0%} of the foam section has no visible outline: "
+                          "the part may be obstructed.")
+        # The conduit continues past the foam; if nothing is visible there, the
+        # apparent foam end is probably an obstruction, not the real end.
+        if not errors and not cand.conduit_after:
+            errors.append("The conduit is not visible after the foam: the foam end may be obstructed "
+                          "or outside the region of interest.")
+
+        edge = min(cap.contrast, cand.contrast_start, cand.contrast_end)
+        c_edges = float(np.clip(edge / 0.6, 0, 1))
+        conf = 0.55 * c_edges + 0.45 * visible
+        if q.warnings:
+            conf *= 0.9
+        if cap.tip_unseen > 0.5:
+            # Nothing visible just outside the cap tip: the cap may continue
+            # through a low-contrast stretch, so P1 cannot be confirmed.
+            conf *= 1.0 - 0.5 * cap.tip_unseen
+            res.warnings.append("Nothing is visible just outside the cap tip; verify P1.")
+        if match is not None:
+            conf *= float(np.clip(match.score / 0.8, 0, 1))
+        res.confidence = float(np.clip(conf, 0, 1))
+        res.details.update(edge_contrast=edge, visible_fraction=visible)
+        if not errors and res.confidence < cfg.min_confidence:
+            errors.append(f"Detection confidence {res.confidence:.0%} is below the minimum "
+                          f"{cfg.min_confidence:.0%}. Use manual correction or improve the image.")
+        res.errors.extend(errors)
+        res.accepted = not errors
+
+    def _expected_cap_px(self) -> tuple[float, float] | None:
+        """Generous pixel window for the cap length, from limits and scale."""
+        lim, mmpp = self.settings.tolerances, self.calibration.mm_per_pixel
+        if lim.cap_min_mm is None or lim.cap_max_mm is None or not mmpp:
+            return None
+        return 0.5 * lim.cap_min_mm / mmpp, 1.5 * lim.cap_max_mm / mmpp
+
+    # --------------------------------------------------------- measurement
+    def _finish(self, res: InspectionResult) -> None:
+        """Lengths, mm conversion and the verdict from res.points/res.accepted."""
+        res.cap_mm = res.foam_mm = res.cap_px = res.foam_px = None
+        if res.points and res.accepted and res.axis is not None:
+            s = [res.axis.project(res.points[k])[0] for k in ("P1", "P2", "P3")]
+            res.cap_px, res.foam_px = s[1] - s[0], s[2] - s[1]
+            h, w = res.image.shape[:2]
+            calib_err = self.calibration.check_image(w, h)
+            if calib_err:
+                res.errors.append(calib_err)
+            else:
+                p1, p2, p3 = (res.points[k] for k in ("P1", "P2", "P3"))
+                res.cap_mm = self.calibration.distance_mm(p1, p2)
+                res.foam_mm = self.calibration.distance_mm(p2, p3)
+        lim = res.limits
+        if res.cap_mm is not None and not lim.is_configured():
+            res.errors.append("Tolerance limits are not configured. Set them in Settings.")
+        if res.errors:
+            res.cap_status = res.foam_status = res.overall = Status.INVALID
+            return
+        res.cap_status = classify(res.cap_mm, lim.cap_min_mm, lim.cap_max_mm)
+        res.foam_status = classify(res.foam_mm, lim.foam_min_mm, lim.foam_max_mm)
+        if Status.INVALID in (res.cap_status, res.foam_status):
+            res.overall = Status.INVALID
+        elif res.cap_status is Status.PASS and res.foam_status is Status.PASS:
+            res.overall = Status.PASS
+        else:
+            res.overall = Status.FAIL
+
+    def recompute_manual(self, base: InspectionResult, points: dict[str, tuple[float, float]]) -> InspectionResult:
+        """Re-measure with operator-placed P1, P2, P3 on the same image.
+
+        Points are projected onto the detected component axis; without one,
+        the line through P1 and P3 is used as the axis.
+        """
+        if base.image is None:
+            raise ValueError("No image to correct.")
+        res = InspectionResult(datetime.now(), base.source, base.image,
+                               limits=copy.deepcopy(self.settings.tolerances),
+                               calibration_id=self.calibration.calibration_id,
+                               mm_per_pixel=self.calibration.mm_per_pixel,
+                               marker_half_px=base.marker_half_px, roi_px=base.roi_px,
+                               manual=True, record_id=base.record_id, image_path=base.image_path)
+        axis = base.axis
+        p1, p3 = np.asarray(points["P1"], float), np.asarray(points["P3"], float)
+        if axis is None:
+            d = p3 - p1
+            if np.linalg.norm(d) < 1:
+                raise ValueError("P1 and P3 are at the same position.")
+            axis = Axis(p1, d / np.linalg.norm(d), float(np.linalg.norm(d)))
+        res.axis = axis
+        proj = {k: axis.point(axis.project(points[k])[0]) for k in ("P1", "P2", "P3")}
+        res.points = {k: (float(v[0]), float(v[1])) for k, v in proj.items()}
+        s1, s2, s3 = (axis.project(res.points[k])[0] for k in ("P1", "P2", "P3"))
+        errs = []
+        if not s1 < s2 < s3:
+            errs.append("Boundaries must be in order P1, P2, P3 along the component axis.")
+        res.errors.extend(errs)
+        res.accepted = not errs
+        res.confidence = 1.0 if not errs else 0.0
+        res.warnings.append("Boundaries placed manually by the operator.")
+        res.details = {"auto_points": base.points, "auto_errors": list(base.errors)}
+        self._finish(res)
+        return res
