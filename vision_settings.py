@@ -3251,12 +3251,15 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
     exp_var = tk.DoubleVar(value=saved_controls.get("exposure") or -6)
     wb_auto = tk.BooleanVar(value=saved_controls.get("white_balance") is None)
     wb_var = tk.DoubleVar(value=saved_controls.get("white_balance") or 4600)
+    focus_auto = tk.BooleanVar(value=saved_controls.get("focus") is None)
+    focus_var = tk.DoubleVar(value=saved_controls.get("focus") or 0)
     pic_rows = {}
 
     def _controls_now():
         return {"saturation": round(sat_var.get()) if pic["shown"] else None,
                 "exposure": None if exp_auto.get() else round(exp_var.get()),
-                "white_balance": None if wb_auto.get() else round(wb_var.get() / 100) * 100}
+                "white_balance": None if wb_auto.get() else round(wb_var.get() / 100) * 100,
+                "focus": None if focus_auto.get() else round(focus_var.get())}
 
     def _show_controls():
         c = _controls_now()
@@ -3266,7 +3269,10 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
             text="Auto" if e is None else ("1/%d s" % 2 ** -e if e < 0 else "%d s" % 2 ** e))
         wb = c["white_balance"]
         pic_rows["white_balance"][0].config(text="Auto" if wb is None else "%d K" % wb)
-        for name, auto in (("exposure", exp_auto), ("white_balance", wb_auto)):
+        f = c["focus"]
+        pic_rows["focus"][0].config(text="Auto" if f is None else "%d" % f)
+        for name, auto in (("exposure", exp_auto), ("white_balance", wb_auto),
+                           ("focus", focus_auto)):
             pic_rows[name][1].state(["disabled" if auto.get() else "!disabled"])
 
     def _on_picture(*_a):
@@ -3289,6 +3295,11 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         if saved_controls.get("white_balance") is None and \
                 2800 <= seen.get("white_balance", 0) <= 6500:
             wb_var.set(seen["white_balance"])
+        if saved_controls.get("focus") is None and seen.get("focus", -1) >= 0:
+            # Cameras count focus steps differently: most to 255, some further
+            if seen["focus"] > 255:
+                pic_rows["focus"][1].config(to=1023)
+            focus_var.set(seen["focus"])
         _show_controls()
 
     if tuned:
@@ -3317,10 +3328,13 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         _slider("saturation", "Saturation", sat_var, 0, 255)
         _slider("exposure", "Exposure", exp_var, -13, 0, exp_auto)
         _slider("white_balance", "White balance", wb_var, 2800, 6500, wb_auto)
+        _slider("focus", "Focus", focus_var, 0, 255, focus_auto)
         _show_controls()
         tk.Label(pb, text="Raise saturation until the stripes look clearly coloured, "
                           "not further. Fix exposure and white balance so the picture "
-                          "doesn't change from part to part. Changes show in the "
+                          "doesn't change from part to part. If the picture is "
+                          "blurred, set focus by hand on a part in the fixture, "
+                          "zoomed in on its edges. Changes show in the "
                           "preview at once and are kept on Save; re-teach the parts "
                           "after changing them.",
                  bg=PANEL, fg=TXT_FAINT, font=(FONT, 10), wraplength=215,
@@ -3340,10 +3354,11 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
             if pic["touched"] and not pic["kept"]:
                 s = stream["s"]
                 if s.index == cam["index"] and saved_controls:
-                    s.set_controls(saved_controls)
+                    s.set_controls({"focus": None, **saved_controls})
                 else:
                     s.set_controls({"saturation": s.controls_at_open().get("saturation"),
-                                    "exposure": None, "white_balance": None})
+                                    "exposure": None, "white_balance": None,
+                                    "focus": None})
             try:
                 stream["s"].release()
             except Exception:

@@ -127,13 +127,14 @@ def open_capture(index: int, width: int = 0, height: int = 0, log=None):
 # The camera properties behind each picture control (see config.py)
 _PROPS = {"saturation": cv2.CAP_PROP_SATURATION,
           "exposure": cv2.CAP_PROP_EXPOSURE,
-          "white_balance": cv2.CAP_PROP_WB_TEMPERATURE}
+          "white_balance": cv2.CAP_PROP_WB_TEMPERATURE,
+          "focus": cv2.CAP_PROP_FOCUS}
 
 
 def apply_controls(cap, controls: dict):
     """Set picture controls on an open capture, best effort: cameras offer
-    different ones. None leaves exposure and white balance to the camera's
-    auto, and saturation as it is."""
+    different ones. None leaves exposure, white balance and focus to the
+    camera's auto, and saturation as it is."""
     if "saturation" in controls and controls["saturation"] is not None:
         cap.set(cv2.CAP_PROP_SATURATION, float(controls["saturation"]))
     if "exposure" in controls:
@@ -149,6 +150,12 @@ def apply_controls(cap, controls: dict):
         else:
             cap.set(cv2.CAP_PROP_AUTO_WB, 0)
             cap.set(cv2.CAP_PROP_WB_TEMPERATURE, float(controls["white_balance"]))
+    if "focus" in controls:
+        if controls["focus"] is None:
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+        else:
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+            cap.set(cv2.CAP_PROP_FOCUS, float(controls["focus"]))
 
 
 def read_controls(cap) -> dict:
@@ -265,9 +272,10 @@ class CameraStream:
             self._cap = cap
             self._open_ok = True
             self._controls_at_open = read_controls(cap)
-            saved = picture_controls_for(self.index)
-            if saved:
-                apply_controls(cap, saved)
+            # Autofocus unless a fixed focus is saved: OpenCV leaves focus
+            # where the last program put it, often out of focus, where the
+            # Windows Camera app turns autofocus on
+            apply_controls(cap, {"focus": None, **picture_controls_for(self.index)})
             self._controls_seen = read_controls(cap)
         else:
             self._running = False
