@@ -183,6 +183,29 @@ MIN_STRIPE_BOX = 8
 # bench above and below, where a thin wire may be only a few percent of it.
 MIN_CABLE_WIDTH = 0.03
 
+# The engine's limits in pixels (how wide a stripe edge may blur, how far
+# apart two stripes must be, its smoothing) were set for a 1280x720 camera.
+# A larger frame is shrunk to WORK_SIDE on its long side before the engine
+# sees it, as an HD frame would be no use with a 4K camera's pixels three
+# times smaller: a sharp 4K picture's stripe edges are three times as many
+# pixels wide, and the engine judged it blurred. Frames up to
+# WORK_FROM_SIDE are judged as they are, as they always were.
+WORK_SIDE = 1280
+WORK_FROM_SIDE = 1920
+
+
+def work_scale(width: int, height: int) -> float:
+    """The scale the engine judges a frame of this size at (see WORK_SIDE)."""
+    side = max(width, height)
+    return 1.0 if side <= WORK_FROM_SIDE else WORK_SIDE / float(side)
+
+
+def model_scale(model: dict) -> float:
+    """The scale a part was taught at; parts taught before frames were
+    shrunk were taught at full size, and their taught widths are in those
+    pixels."""
+    return float(model.get("work_scale", 1.0))
+
 
 @dataclass
 class GroupResult:
@@ -425,8 +448,32 @@ def _turn_rect(rect, frame_h: int):
     return frame_h - (y + h), x, h, w
 
 
-def _turn(frame: np.ndarray, recipe: Recipe) -> Tuple[np.ndarray, Recipe]:
-    """The frame and recipe as the engine should see them."""
+def _scale_rect(rect, scale: float):
+    x, y, w, h = rect
+    return (int(round(x * scale)), int(round(y * scale)),
+            max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+
+
+def _shrink(frame: np.ndarray, recipe: Recipe, scale: float) -> Tuple[np.ndarray, Recipe]:
+    """The frame and recipe at `scale` (see WORK_SIDE). The ROIs are kept as
+    drawn on the frame; what the engine taught (widths, spacing) is in the
+    pixels it was taught at, the same scale."""
+    if scale == 1.0:
+        return frame, recipe
+    fh, fw = frame.shape[:2]
+    small = cv2.resize(frame, (max(1, int(round(fw * scale))), max(1, int(round(fh * scale)))),
+                       interpolation=cv2.INTER_AREA)
+    shrunk = recipe.copy()
+    shrunk.roi = _scale_rect(recipe.roi, scale)
+    shrunk.inspection_region = _scale_rect(recipe.inspection_region, scale)
+    shrunk.image_size = (small.shape[1], small.shape[0])
+    return small, shrunk
+
+
+def _turn(frame: np.ndarray, recipe: Recipe, scale: float = 1.0) -> Tuple[np.ndarray, Recipe]:
+    """The frame and recipe as the engine should see them: at `scale`, and
+    turned if the cable is upright."""
+    frame, recipe = _shrink(frame, recipe, scale)
     if not _upright(recipe):
         return frame, recipe
     fh = frame.shape[0]
@@ -438,16 +485,18 @@ def _turn(frame: np.ndarray, recipe: Recipe) -> Tuple[np.ndarray, Recipe]:
     return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE), turned
 
 
-def _turn_back(points: np.ndarray, recipe: Recipe, frame_h: int) -> np.ndarray:
-    """Points found in the turned frame, in the frame as captured."""
-    if not _upright(recipe):
-        return points
+def _turn_back(points: np.ndarray, recipe: Recipe, frame_h: int, scale: float = 1.0) -> np.ndarray:
+    """Points found in the turned frame at `scale`, in the frame as captured
+    (`frame_h` high)."""
     pts = np.asarray(points, np.float32)
-    return np.stack([pts[:, 1], frame_h - pts[:, 0]], axis=1)
+    if _upright(recipe):
+        small_h = int(round(frame_h * scale)) if scale != 1.0 else frame_h
+        pts = np.stack([pts[:, 1], small_h - pts[:, 0]], axis=1)
+    return pts / scale if scale != 1.0 else pts
 
 
-def _outlines(m, recipe: Recipe, frame_h: int) -> List[np.ndarray]:
-    return [_turn_back(st.polygon, recipe, frame_h) for st in m.stripes]
+def _outlines(m, recipe: Recipe, frame_h: int, scale: float = 1.0) -> List[np.ndarray]:
+    return [_turn_back(st.polygon, recipe, frame_h, scale) for st in m.stripes]
 
 
 def _seen(m) -> str:
@@ -472,7 +521,7 @@ def _recipe(name: str, frame: np.ndarray, group: dict) -> Recipe:
                   detection={"min_cable_width_frac": MIN_CABLE_WIDTH})
 
 
-def _with_pitch(frame: np.ndarray, recipe: Recipe) -> Recipe:
+def _with_pitch(frame: np.ndarray, recipe: Recipe, scale: float = 1.0) -> Recipe:
     """The recipe with its stripes' spacing set, as seen in `frame`.
 
     Until a part is taught the engine has no spacing to keep the stripe group
@@ -481,7 +530,7 @@ def _with_pitch(frame: np.ndarray, recipe: Recipe) -> Recipe:
     spacing; with it the engine leaves out what lies apart from the group, as
     it does on the line.
     """
-    turned_frame, turned = _turn(frame, recipe)
+    turned_frame, turned = _turn(frame, recipe, scale)
     try:
         m = detect(turned_frame, turned)
     except SetupError:
@@ -524,8 +573,9 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
     """
     presets = presets or _SHIPPED
     _check_boxes(roi, area)
-    recipe = _with_pitch(frame, _recipe("read", frame, {"roi": roi, "area": area}))
-    turned_frame, turned = _turn(frame, recipe)
+    scale = work_scale(frame.shape[1], frame.shape[0])
+    recipe = _with_pitch(frame, _recipe("read", frame, {"roi": roi, "area": area}), scale)
+    turned_frame, turned = _turn(frame, recipe, scale)
     try:
         m = detect(turned_frame, turned)
     except SetupError as e:
@@ -552,10 +602,11 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
         "seen_body": seen_body,
         "seen_colour": seen_colour,
         "count": len(m.stripes),
-        "stripe_width": float(np.median([st.width_px for st in m.stripes])),
-        "span": float(m.stripes[-1].end - m.stripes[0].start),
+        # in the frame's pixels
+        "stripe_width": float(np.median([st.width_px for st in m.stripes])) / scale,
+        "span": float(m.stripes[-1].end - m.stripes[0].start) / scale,
     }
-    return found, _outlines(m, recipe, frame.shape[0])
+    return found, _outlines(m, recipe, frame.shape[0], scale)
 
 
 def teach(part_number: str, frames, groups: List[dict]) -> dict:
@@ -576,23 +627,24 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
         raise ValueError("No picture of the good part.")
     fh, fw = frames[0].shape[:2]
     frames = [f for f in frames if f.shape[:2] == (fh, fw)]
+    scale = work_scale(fw, fh)
     recipes = []
     for n, group in enumerate(groups, start=1):
         try:
             _check_boxes(group.get("roi"), group.get("area"))
             if not group.get("body") or not group.get("colour") or not group.get("count"):
                 raise ValueError("Choose the cable colour, stripe colour and count.")
-            recipe = _with_pitch(frames[0], _recipe(f"{part_number} G{n}", frames[0], group))
+            recipe = _with_pitch(frames[0], _recipe(f"{part_number} G{n}", frames[0], group), scale)
             session = TeachSession()
             first_error = None
             for frame in frames:
-                turned_frame, turned = _turn(frame, recipe)
+                turned_frame, turned = _turn(frame, recipe, scale)
                 ok, msg = session.add_auto(turned_frame, turned)
                 if not ok and first_error is None:
                     first_error = msg.replace("auto sample rejected: ", "")
             if not session.cable_widths:
                 raise ValueError(first_error.capitalize() + ".")
-            turned = _turn(frames[0], recipe)[1]
+            turned = _turn(frames[0], recipe, scale)[1]
             session.build(turned)
         except ValueError as e:
             raise ValueError(f"Group {n}: {e}")
@@ -605,6 +657,7 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
         "engine": ENGINE,
         "created": datetime.now().isoformat(timespec="seconds"),
         "frame_size": [fw, fh],
+        "work_scale": round(scale, 6),
         "groups": recipes,
     }
     return model
@@ -612,9 +665,10 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
 
 # ── Inspection ──────────────────────────────────────────────────────────────
 
-def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore):
-    """The engine's measurement and verdict for one group in one frame."""
-    turned_frame, turned = _turn(frame, recipe)
+def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, scale: float = 1.0):
+    """The engine's measurement and verdict for one group in one frame,
+    judged at `scale` (see model_scale)."""
+    turned_frame, turned = _turn(frame, recipe, scale)
     m = detect(turned_frame, turned)
     shades = _stripe_shades(turned, presets)
     if shades is not None:
@@ -674,7 +728,8 @@ def _judgement(status: str, verdicts) -> str:
     return "ERROR"
 
 
-def _group_result(recipe: Recipe, m, verdict, frame_h: int, verdicts=None) -> GroupResult:
+def _group_result(recipe: Recipe, m, verdict, frame_h: int, verdicts=None,
+                  scale: float = 1.0) -> GroupResult:
     """`verdicts` are those of the frames judged, by default `verdict` alone."""
     result = GroupResult(ok=verdict.status == PASS, colour=recipe.stripe_colour,
                          expected=recipe.stripe_count, region=tuple(recipe.roi),
@@ -684,19 +739,19 @@ def _group_result(recipe: Recipe, m, verdict, frame_h: int, verdicts=None) -> Gr
     if m is not None:
         result.count = len(m.stripes)
         result.seen = _seen(m)
-        result.stripe_boxes = _outlines(m, recipe, frame_h)
+        result.stripe_boxes = _outlines(m, recipe, frame_h, scale)
     else:
         result.seen = "not judged"
     return result
 
 
 def _inspect_still(part_number: str, frame: np.ndarray, groups: List[Recipe],
-                   presets: PresetStore) -> List[GroupResult]:
+                   presets: PresetStore, scale: float = 1.0) -> List[GroupResult]:
     """Judge each group on one still picture."""
     results = []
     for n, recipe in enumerate(groups, start=1):
         try:
-            m, verdict = _judge(frame, recipe, presets)
+            m, verdict = _judge(frame, recipe, presets, scale)
         except SetupError as e:
             results.append(GroupResult(ok=False, colour=recipe.stripe_colour,
                                        expected=recipe.stripe_count,
@@ -704,13 +759,13 @@ def _inspect_still(part_number: str, frame: np.ndarray, groups: List[Recipe],
                                        status="ERROR", reasons=[str(e)]))
         else:
             _log_frame(part_number, n, "still", m, verdict)
-            results.append(_group_result(recipe, m, verdict, frame.shape[0]))
+            results.append(_group_result(recipe, m, verdict, frame.shape[0], scale=scale))
         _log_group(part_number, n, results[-1])
     return results
 
 
 def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Recipe],
-                  frame_size):
+                  frame_size, scale: float = 1.0):
     """Judge each group with the engine's inspection cycle on the check's camera.
 
     As in the marker app, a result needs several fresh frames in a row with
@@ -746,7 +801,7 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
             if done[i] is not None:
                 continue
             try:
-                m, verdict = _judge(frame, recipe, check.presets)
+                m, verdict = _judge(frame, recipe, check.presets, scale)
             except SetupError as e:
                 done[i] = GroupResult(ok=False, colour=recipe.stripe_colour,
                                       expected=recipe.stripe_count,
@@ -793,7 +848,8 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
             _log_group(part_number, n, d)
             continue
         res, m, verdicts = d
-        results.append(_group_result(recipe, m, res.verdict, shown_frame.shape[0], verdicts))
+        results.append(_group_result(recipe, m, res.verdict, shown_frame.shape[0], verdicts,
+                                     scale))
         _log_group(part_number, n, results[-1],
                    f" ({res.frames_used} frames: {', '.join(res.frame_statuses) or 'none'})")
     return results, shown_frame
@@ -834,7 +890,7 @@ def inspect(check: StripeCheck, part_number: str,
         if (frame.shape[1], frame.shape[0]) != (fw, fh):
             return _error(f"This picture is {frame.shape[1]}x{frame.shape[0]}, "
                           f"but this part was taught at {fw}x{fh}.")
-        results = _inspect_still(part_number, frame, groups, check.presets)
+        results = _inspect_still(part_number, frame, groups, check.presets, model_scale(model))
     else:
         index, width, height = check.camera_settings()
         stream = camera.acquire(index, width, height) if index >= 0 else None
@@ -842,7 +898,7 @@ def inspect(check: StripeCheck, part_number: str,
             return _error(f"{check.name} not available")
         try:
             results, frame = _inspect_live(check, part_number, stream, groups,
-                                           model["frame_size"])
+                                           model["frame_size"], model_scale(model))
         finally:
             stream.release()
         if results is None:
