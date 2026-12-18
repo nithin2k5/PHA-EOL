@@ -14,6 +14,7 @@ It is built like the other consoles - handed a window or a panel to fill - and
 drawn in the shared palette from ui.py.
 """
 import os
+import re
 import threading
 import time
 import tkinter as tk
@@ -2215,7 +2216,12 @@ MAX_REFS = 12
 
 
 def _dialog(parent, title, width, height):
-    """Modal toplevel, centred on the app window, styled like the page."""
+    """Modal toplevel, centred on the app window, styled like the page.
+
+    A teach, calibrate or test dialog (asked for at least 900 px wide) opens
+    nearly as large as the screen, so the picture is as big as it can be and
+    every step fits; smaller dialogs keep their size.
+    """
     win = tk.Toplevel(parent)
     win.title(title)
     win.configure(bg=BG)
@@ -2223,11 +2229,18 @@ def _dialog(parent, title, width, height):
     win.resizable(True, True)
     root = parent.winfo_toplevel()
     root.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    if width >= 900:
+        width = max(width, int(sw * 0.94))
+        height = max(height, int(sh * 0.88))
     # Never larger than the screen, or the footer buttons fall off it.
-    width = min(width, win.winfo_screenwidth() - 40)
-    height = min(height, win.winfo_screenheight() - 80)
-    x = root.winfo_rootx() + (root.winfo_width() - width) // 2
-    y = root.winfo_rooty() + (root.winfo_height() - height) // 3
+    width = min(width, sw - 40)
+    height = min(height, sh - 80)
+    if width >= 900:
+        x, y = (sw - width) // 2, max((sh - 40 - height) // 2, 0)
+    else:
+        x = root.winfo_rootx() + (root.winfo_width() - width) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - height) // 3
     win.geometry("%dx%d+%d+%d" % (width, height, max(x, 0), max(y, 0)))
     win.grab_set()
     return win
@@ -2259,20 +2272,118 @@ def _dialog_footer(win):
     return foot_in
 
 
+class _Checklist(tk.Frame):
+    """What a dialog still needs before it can be saved, along its footer.
+
+    Set like the label it replaces, with config(text=...): the items are
+    written "✓ name" when done and "○ name" when not. Shown as "2 of 5 done"
+    and a chip for each item, green with a tick once it is done.
+    """
+
+    _ITEM = re.compile(r"([✓○])\s+(.+?)(?=\s+[✓○]\s|\s*$)")
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=PANEL)
+        self._text = None
+        self._count = tk.Label(self, text="", bg=PANEL, fg=TXT, font=(FONT, 11, "bold"))
+        self._count.pack(side="left", padx=(0, 10))
+        self._chips = tk.Frame(self, bg=PANEL)
+        self._chips.pack(side="left")
+
+    def configure(self, cnf=None, **kw):
+        text = kw.pop("text", None)
+        if cnf or kw:
+            super().configure(cnf, **kw)
+        if text is not None and text != self._text:
+            self._text = text
+            self._paint([(mark == "✓", name.strip()) for mark, name in self._ITEM.findall(text)])
+
+    config = configure
+
+    def _paint(self, items):
+        for w_ in self._chips.winfo_children():
+            w_.destroy()
+        done = sum(ok for ok, _ in items)
+        self._count.config(text="%d of %d done" % (done, len(items)) if items else "",
+                           fg=OK_GREEN if items and done == len(items) else TXT)
+        for ok, name in items:
+            tk.Label(self._chips, text=("✓ " if ok else "") + name,
+                     bg=ui.SUCCESS_SOFT if ok else ui.SUBTLE,
+                     fg=OK_GREEN if ok else TXT_DIM,
+                     font=(FONT, 10, "bold" if ok else "normal"),
+                     padx=8, pady=3).pack(side="left", padx=(0, 6))
+
+
+def _checklist(parent):
+    return _Checklist(parent)
+
+
+class _Badge(tk.Label):
+    """A step's number. The dialogs colour it green once the step is done;
+    the rail then shows a tick for it and marks the first step not yet done
+    as the one to do next (see _paint_steps)."""
+
+    def __init__(self, parent, number, rail):
+        super().__init__(parent, text=str(number), bg=ui.SUBTLE, fg=TXT,
+                         font=(FONT, 12, "bold"), width=3, pady=2)
+        self.number = number
+        self.rail = rail
+        self.done = False
+
+    def configure(self, cnf=None, **kw):
+        if "bg" in kw:
+            self.done = kw.pop("bg") == OK_GREEN
+            kw.pop("fg", None)
+            if cnf or kw:
+                super().configure(cnf, **kw)
+            _paint_steps(self.rail)
+            return None
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+
+def _paint_steps(rail):
+    """Done steps ticked, the first step not done highlighted, the rest dim."""
+    current = next((s for s in rail._steps if not s["badge"].done), None)
+    for s in rail._steps:
+        badge = s["badge"]
+        if badge.done:
+            look = (OK_GREEN, ui.TEXT_ON_DARK, "✓", TXT, BG)
+        elif s is current:
+            look = (ui.ACCENT_FILL, ui.TEXT_ON_ACCENT, str(badge.number), ACCENT, ui.ACCENT_FILL)
+        else:
+            look = (ui.SUBTLE, TXT_DIM, str(badge.number), TXT_DIM, BG)
+        fill, ink, text, title_ink, bar = look
+        tk.Label.configure(badge, bg=fill, fg=ink, text=text)
+        s["title"].config(fg=title_ink)
+        s["bar"].config(bg=bar)
+
+
 def _step(parent, number, title):
-    """Numbered step block in the wizard rail. Returns its body frame."""
+    """Numbered step block in the wizard rail. Returns its body frame and badge.
+
+    A bar down its left side marks the step to do next.
+    """
     wrap = tk.Frame(parent, bg=BG)
     wrap.pack(fill="x", pady=(0, 14))
-    head = tk.Frame(wrap, bg=BG)
+    bar = tk.Frame(wrap, bg=BG, width=4)
+    bar.pack(side="left", fill="y", padx=(0, 8))
+    inner = tk.Frame(wrap, bg=BG)
+    inner.pack(side="left", fill="x", expand=True)
+    head = tk.Frame(inner, bg=BG)
     head.pack(fill="x")
-    badge = tk.Label(head, text=str(number), bg=ui.SUBTLE, fg=TXT,
-                     font=(FONT, 11, "bold"), width=3)
+    badge = _Badge(head, number, parent)
     badge.pack(side="left")
-    tk.Label(head, text=title, bg=BG, fg=TXT,
-             font=(FONT, 12, "bold")).pack(side="left", padx=(8, 0))
-    body = tk.Frame(wrap, bg=BG)
-    body.pack(fill="x", padx=(34, 0), pady=(6, 0))
+    name = tk.Label(head, text=title, bg=BG, fg=TXT, font=(FONT, 13, "bold"))
+    name.pack(side="left", padx=(10, 0))
+    body = tk.Frame(inner, bg=BG)
+    body.pack(fill="x", padx=(38, 0), pady=(6, 0))
     wrap.badge = badge
+    if not hasattr(parent, "_steps"):
+        parent._steps = []
+    parent._steps.append({"badge": badge, "title": name, "bar": bar})
+    _paint_steps(parent)
     return body, badge
 
 
@@ -2314,8 +2425,7 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
     # whole no matter how many references are loaded.
     foot_in = _dialog_footer(win)
 
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11),
-                         anchor="w", justify="left")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
 
     btn_save = _btn(foot_in, "Save Dataset", BTN_SUCCESS, font_size=12, pady=8,
@@ -3669,8 +3779,7 @@ def _open_stripe_teach(parent, check, part_number=None):
     result = {"saved": None}
 
     foot_in = _dialog_footer(win)
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11),
-                         anchor="w", justify="left")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
     btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
     btn_save.pack(side="right")
@@ -4788,7 +4897,7 @@ def _open_measure_scale(parent, check):
     result = {"saved": False}
 
     foot_in = _dialog_footer(win)
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11), anchor="w")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
     btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
     btn_save.pack(side="right")
@@ -4944,7 +5053,7 @@ def _open_measure_teach(parent, check, part_number=None):
     out = {"saved": None}
 
     foot_in = _dialog_footer(win)
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11), anchor="w")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
     btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
     btn_save.pack(side="right")
@@ -5456,7 +5565,7 @@ def _open_optical_scale(parent, check):
     result = {"saved": False}
 
     foot_in = _dialog_footer(win)
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 11), anchor="w")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
     btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
     btn_save.pack(side="right")
@@ -5483,9 +5592,9 @@ def _open_optical_scale(parent, check):
                    "scale.")
     s2, b2 = _step(rail, 2, "Mark the ruler")
     method_var = tk.StringVar(value=previous["method"] if previous else "length")
-    ttk.Radiobutton(s2, text="Known length: the box spans a length I type",
+    ttk.Radiobutton(s2, text="Known length",
                     variable=method_var, value="length").pack(anchor="w")
-    ttk.Radiobutton(s2, text="Ruler marks: find the marks along the box",
+    ttk.Radiobutton(s2, text="Find the ruler marks",
                     variable=method_var, value="ruler").pack(anchor="w", pady=(2, 6))
     method_note = _rail_note(s2, "")
     px_lbl = tk.Label(s2, text="—", bg=BG, fg=TXT_DIM, font=(MONO, 12, "bold"), anchor="w")
@@ -5661,7 +5770,7 @@ def _open_optical_teach(parent, check, part_number=None):
     out = {"saved": None}
 
     foot_in = _dialog_footer(win)
-    checklist = tk.Label(foot_in, text="", bg=PANEL, fg=TXT_DIM, font=(MONO, 10), anchor="w")
+    checklist = _checklist(foot_in)
     checklist.pack(side="left")
     btn_save = _btn(foot_in, "Save", BTN_SUCCESS, font_size=12, pady=8, icon="check")
     btn_save.pack(side="right")
