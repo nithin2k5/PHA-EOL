@@ -5088,6 +5088,17 @@ def _open_optical_teach(parent, check, part_number=None):
                 return "Type the limits as numbers."
         return optical_check.check_limits(vals) or ""
 
+    def _side_of_cap():
+        """The end of the inspection area the cap box is at, or None: a wide
+        area's left or right end, a tall one's top or bottom."""
+        area, cap = state["area"], state["cap"]
+        if area is None or cap is None:
+            return None
+        cx, cy = cap["x"] + cap["width"] / 2, cap["y"] + cap["height"] / 2
+        if area["width"] >= area["height"]:
+            return "left" if cx < area["x"] + area["width"] / 2 else "right"
+        return "top" if cy < area["y"] + area["height"] / 2 else "bottom"
+
     def _cap_inside():
         return (state["area"] is not None and state["cap"] is not None
                 and optical_check.box_inside(state["cap"], state["area"]))
@@ -5172,6 +5183,10 @@ def _open_optical_teach(parent, check, part_number=None):
                 pno_note.config(text="", fg=TXT_FAINT)
         if state["cap"] is not None and state["area"] is not None and not _cap_inside():
             cap_note.config(text="The cap box must lie inside the inspection area.", fg=WARN)
+        elif _side_of_cap() not in (None, side_var.get()):
+            cap_note.config(text="The cap box is at the %s end of the inspection area, but "
+                                 "“Cap at the” says %s." % (_side_of_cap(), side_var.get()),
+                            fg=WARN)
         else:
             cap_note.config(text="", fg=TXT_FAINT)
         lim_note.config(text=_limits_why(), fg=WARN)
@@ -5256,6 +5271,9 @@ def _open_optical_teach(parent, check, part_number=None):
         if final:
             if mode == "area" and roi is not None and state["cap"] is None:
                 _set_mode("cap")        # the cap is drawn next
+            side = _side_of_cap() if mode == "cap" else None
+            if side is not None and side != side_var.get():
+                side_var.set(side)      # measures again, through its trace
             _measure()
 
     def _on_frame(frames, label):
