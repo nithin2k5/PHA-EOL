@@ -35,12 +35,8 @@ try:
     from vision_engine import VisionController, load_camera_config, load_vision_config
 except ImportError:
     camera = captures = stripe_check = None
-# The measurement is optional: without it the other checks still run
-try:
-    from vision_engine.measurement import measure_check
-except ImportError:
-    measure_check = None
-# So is the optical measurement of the cap and the foam, on either camera
+# The optical measurement of the cap and the foam, on either camera, is
+# optional: without it the other checks still run
 try:
     from vision_engine.optical import optical_check
 except ImportError:
@@ -2029,16 +2025,13 @@ class EOLTesterGUI:
 
     def taught_checks(self, number, part_number):
         """The checks taught for a part on camera `number`, as (name, check)
-        pairs: its stripe check, then its object check, then on camera 1 its
-        measurement, then its optical measurement, each only if the part has
-        one there."""
+        pairs: its stripe check, then its object check, then its optical
+        measurement, each only if the part has one there."""
         if not part_number:
             return []
         source = self.camera_source(number)
         checks = [("STRIPES", stripe_check.for_camera(source)),
                   ("OBJECT", VisionController(source))]
-        if number == 1 and measure_check is not None:
-            checks.append(("MEASURE", measure_check.for_camera("cam1")))
         if optical_check is not None:
             checks.append(("OPTICAL", optical_check.for_camera(source)))
         return [(name, check) for name, check in checks if check.has_model(part_number)]
@@ -2074,7 +2067,7 @@ class EOLTesterGUI:
                 found["no_cable"] = found["no_cable"] or result.no_cable
                 if result.seen:
                     found["seen"].append(result.seen)
-            elif name in ("MEASURE", "OPTICAL") and result.seen:
+            elif name == "OPTICAL" and result.seen:
                 found["seen"].append(result.seen)
             print(f"[{tag}] {part_number} {name}: {verdict} "
                   f"({(getattr(result, 'seen', '') or result.error or 'part found')})")
@@ -2098,7 +2091,7 @@ class EOLTesterGUI:
             for name, result, verdict in pictures:
                 if name == "STRIPES":
                     img = self.with_stripe_regions(result, img)
-                elif name in ("MEASURE", "OPTICAL"):
+                elif name == "OPTICAL":
                     img = result.draw(img)
                 elif result.match_box:
                     x, y, w, h = result.match_box
@@ -2114,8 +2107,8 @@ class EOLTesterGUI:
         """Check the part on both cameras, before its PLC test starts.
 
         Each camera runs the checks taught for the part on it in Vision
-        Settings: its stripe check, its object check, and on camera 1 its
-        measurement of the cable's lengths, whichever it has. They run on a
+        Settings: its stripe check, its object check and its optical
+        measurement of the cap and the foam, whichever it has. They run on a
         worker thread so the window keeps painting, and the verdicts show as
         soon as they are in. A part with nothing taught for a camera isn't
         checked on it: camera 1 then keeps the PLC's verdict, and camera 2

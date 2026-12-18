@@ -11,8 +11,7 @@ The measuring itself is done by the optical measurement engine (engine/, taken
 from the OpticalMeasurement project); this module keeps each camera's
 calibration and each part's settings, and turns the engine's results into the
 OK / NG / ERROR the test console shows. It is a check of its own, next to the
-stripe and object checks and the cable measurement (vision_engine/measurement),
-and shares nothing with them but the cameras and the pictures kept.
+stripe and object checks, and shares nothing with them but the cameras and the pictures kept.
 
 Methodology:
   - Calibration: a ruler lies in the picture at the cable's height. Once per
