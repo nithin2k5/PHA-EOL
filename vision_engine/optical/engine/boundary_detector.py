@@ -43,6 +43,9 @@ class AxialProfiles:
     # in a band narrower than the conduit: what the part itself looks like
     # there, whatever the silhouette width says (fixtures behind it disturb it).
     core_lightness: np.ndarray | None = None
+    # strip_linear sampled on the straight axis, without the traced bend:
+    # where the part's outline is hidden the traced line can stray off it
+    strip_straight: np.ndarray | None = None
 
     @property
     def length(self) -> int:
@@ -218,6 +221,8 @@ def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: Detecti
     lab_strip = sample_strip(lab, axis.origin, axis.u, axis.n, axis.length, -half, half, bend=bend)
     lin_strip = strip if linear is None else sample_strip(linear, axis.origin, axis.u, axis.n, axis.length,
                                                           -half, half, bend=bend)
+    straight = lin_strip if bend is None else sample_strip(
+        gray if linear is None else linear, axis.origin, axis.u, axis.n, axis.length, -half, half)
     gy = vertical_gradient(strip, 0.8)
     thr = edge_threshold(gy, cfg.sensitivity)
     c0 = half
@@ -290,4 +295,5 @@ def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: Detecti
         strip_linear=lin_strip,
         half_height=half,
         core_lightness=core_l,
+        strip_straight=straight,
     )

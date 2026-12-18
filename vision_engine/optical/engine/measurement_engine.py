@@ -216,11 +216,13 @@ class MeasurementEngine:
 
         ok = prof.valid & ~np.isnan(prof.half_width)
         lo, hi = int(np.ceil(s1)), int(np.floor(s3))
-        visible = float(prof.present[lo:hi].mean()) if hi > lo else 0.0
+        # Where the foam looks like foam it counts as visible, its outline hidden or not
+        present = prof.present if cand.seen is None else prof.present | cand.seen
+        visible = float(present[lo:hi].mean()) if hi > lo else 0.0
         if cap.hidden_fraction > cfg.max_occlusion_fraction:
             errors.append(f"{cap.hidden_fraction:.0%} of the cap section is hidden or has no contrast "
                           f"(limit {cfg.max_occlusion_fraction:.0%}): the part may be obstructed.")
-        foam_vis = float(prof.present[int(np.ceil(s2)):hi].mean()) if hi > s2 else 0.0
+        foam_vis = float(present[int(np.ceil(s2)):hi].mean()) if hi > s2 else 0.0
         if 1.0 - foam_vis > cfg.max_occlusion_fraction:
             errors.append(f"{1 - foam_vis:.0%} of the foam section has no visible outline: "
                           "the part may be obstructed.")

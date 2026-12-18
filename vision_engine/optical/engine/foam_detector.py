@@ -32,6 +32,9 @@ class FoamCandidate:
     contrast_end: float
     conduit_after: bool  # conduit of the base width visible after the foam
     conduit_before: bool  # ... and before it (absent when the cap adjoins the foam)
+    # Columns that look like the foam, its outline seen or not; None when its
+    # ends come from the width profile alone
+    seen: np.ndarray | None = None
 
 
 @dataclass
@@ -132,13 +135,32 @@ def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: flo
         face_win = max(3, int(round(0.5 * w_base)))
         start, _ = refine_end_face(p, start, w_base, r_foam, face_win)
         end, _ = refine_end_face(p, end, w_base, r_foam, face_win)
-        start, end, look, moved = check_ends(p, start, end, w_base)
+        look_ends = match_look(p, start, end, w_base)
+        seen = None
+        if look_ends is not None:
+            # The foam reaches as far as it looks like foam, whatever the
+            # background does to its width there (a shadow, a dark slot)
+            o_start, o_end, seen = look_ends
+            start, _ = refine_end_face(p, o_start, w_base, r_foam, face_win)
+            end, _ = refine_end_face(p, o_end, w_base, r_foam, face_win)
+            if abs(start - o_start) > 2 * face_win:
+                start = o_start
+            if abs(end - o_end) > 2 * face_win:
+                end = o_end
+            look, moved = None, (False, False)
+        else:
+            start, end, look, moved = check_ends(p, start, end, w_base)
         if end - start < cfg.min_segment_px:
             continue
+        if any(abs(c.start - start) < win and abs(c.end - end) < win for c in cands):
+            continue    # the same foam, reached from another piece of it
         span = max(3, min(int(round(0.5 * (end - start))), 2 * win))
-        # A moved end may have no width step: rate it on what moved it.
+        # A moved end may have no width step: rate it on what moved it, and
+        # an end found by the foam's look on where the look changes.
         sig_s = look if moved[0] and look is not None else score
         sig_e = look if moved[1] and look is not None else score
+        if seen is not None:
+            sig_s = sig_e = smooth(seen.astype(float), 3)
         cands.append(FoamCandidate(
             start=start, end=end,
             strength=float(score[s:e].sum()),
@@ -146,6 +168,7 @@ def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: flo
             contrast_end=step_contrast(sig_e, end, span, rising=False),
             conduit_after=_conduit_beside(p, end, w_base, cfg, after=True),
             conduit_before=_conduit_beside(p, start, w_base, cfg, after=False),
+            seen=seen,
         ))
     # A small fraction of the strongest section is a blip (a fitting, a mark,
     # a fixture edge), not a foam, however clean its surroundings look.
@@ -156,6 +179,88 @@ def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: flo
     # before it (unless the cap adjoins the foam directly).
     cands.sort(key=lambda c: (c.conduit_after, c.conduit_before, c.strength), reverse=True)
     return FoamAnalysis(score, thr, w_base, t_base, cands)
+
+
+# The stretch the foam's look is taken from: its width within this fraction
+LOOK_WIDTH_TOLERANCE = 0.2
+# Rows compared, as a fraction of the foam's radius about its centre: inside
+# its outline, so what lies behind the part plays no part
+LOOK_BAND = 0.85
+# A column may be this fraction of the foam's radius off the straight axis
+# (a sagging cable) and still be compared at the foam's centre
+LOOK_SHIFT = 0.25
+# A column is foam when its difference from the foam's look is within this
+# many times the foam's own (its texture), or this many grey levels above it
+LOOK_RATIO = 4.0
+LOOK_MARGIN = 12.0
+
+
+def match_look(p: AxialProfiles, start: float, end: float,
+               w_base: float) -> tuple[float, float, np.ndarray] | None:
+    """Where the foam found between ``start`` and ``end`` really begins and ends.
+
+    Its width needs both of its edges, and what lies behind the part can hide
+    one of them for most of the foam: the foam's own shadow below it, a dark
+    slot above it. Across its width, though, the foam looks the same all
+    along: lit from the same side, with the same texture. Its cross-section
+    is taken from the stretch where its width is clear, and the foam is every
+    column next to it, on either side, whose cross-section matches it; the
+    conduit, or the background beyond its ends, does not. The comparison is
+    made on the straight axis, so a traced centre line that strays off the
+    part where its width is not seen does not move it.
+
+    Returns (start, end, the columns that matched), or None when the
+    candidate has no stretch of clear foam width to take its look from.
+    """
+    a, b = int(np.ceil(start)), int(np.floor(end))
+    if b - a < 8:
+        return None
+    ok = p.valid & ~np.isnan(p.half_width)
+    hw = np.nan_to_num(p.half_width)
+    r_foam = float(np.median(hw[a:b][ok[a:b]])) if ok[a:b].any() else 0.0
+    if r_foam <= 1.25 * w_base:
+        return None
+    core = ok & (np.abs(hw / r_foam - 1.0) <= LOOK_WIDTH_TOLERANCE)
+    core[:a] = False
+    core[b:] = False
+    idx = np.nonzero(core)[0]
+    if len(idx) < max(5, int(round(w_base))):
+        return None
+    strip = p.strip_straight
+    c0, n_rows = p.half_height, strip.shape[0]
+    h = int(LOOK_BAND * r_foam)
+    shift = max(2, int(round(LOOK_SHIFT * r_foam)))
+    shift = min(shift, c0 - h, n_rows - 1 - c0 - h)
+    if shift < 0:
+        return None
+    shifts = range(-shift, shift + 1)
+
+    def diff(template):
+        """Mean absolute difference of each column from ``template``, at the
+        shift that fits it best, and that shift."""
+        best = np.full(p.length, np.inf, np.float32)
+        at = np.zeros(p.length, int)
+        for k in shifts:
+            d = np.abs(strip[c0 + k - h: c0 + k + h + 1] - template[:, None]).mean(axis=0)
+            better = d < best
+            best[better], at[better] = d[better], k
+        return best, at
+
+    # The foam's cross-section, from its clear stretch, each column at its own centre
+    _, at = diff(np.median(strip[c0 - h: c0 + h + 1, idx], axis=1))
+    rows = np.arange(-h, h + 1)[:, None]
+    template = np.median(strip[c0 + at[idx][None, :] + rows, idx[None, :]], axis=1)
+    d, _ = diff(template)
+    d = nan_median_filter(d, 5)
+    ref = float(np.median(d[idx]))
+    foam = d <= max(LOOK_RATIO * ref, ref + LOOK_MARGIN)
+    foam = close_gaps(foam, max(3, int(round(0.5 * r_foam))))
+    for s0, e0 in runs(foam):
+        if s0 <= idx[len(idx) // 2] < e0:
+            seen = np.zeros(p.length, bool)
+            seen[s0:e0] = True
+            return s0 - 0.5, e0 - 0.5, seen
+    return None
 
 
 # A foam end moves inwards past the conduit, or past a part of another
@@ -232,9 +337,15 @@ def check_ends(p: AxialProfiles, start: float, end: float,
 
 
 def first_after(cands: list[FoamCandidate], pos: float, w_base: float) -> FoamCandidate | None:
-    """The first foam that starts after ``pos`` (a located cap's tail)."""
+    """The first foam that starts after ``pos`` (a located cap's tail) and
+    is followed by the conduit; else the first after it. A thicker stretch
+    of conduit can lie between the cap and the foam, and ends at the foam,
+    not at more conduit."""
     after = [c for c in cands if c.start >= pos - 2 * w_base]
-    return min(after, key=lambda c: c.start) if after else None
+    if not after:
+        return None
+    followed = [c for c in after if c.conduit_after]
+    return min(followed or after, key=lambda c: c.start)
 
 
 def analyse_foam(p: AxialProfiles, cfg: DetectionSettings, after: float | None = None) -> FoamAnalysis:
