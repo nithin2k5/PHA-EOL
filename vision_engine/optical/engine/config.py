@@ -58,8 +58,8 @@ class ToleranceSettings:
 class CameraSettings:
     index: int = 0
     backend: str = "auto"  # auto | dshow | msmf | avfoundation | v4l2 | any
-    width: int = 1920
-    height: int = 1080
+    width: int = 1280
+    height: int = 720
     fps: int = 30
     auto_exposure: bool = True
     exposure: float | None = None  # driver units; used when auto_exposure is False
