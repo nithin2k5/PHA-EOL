@@ -35,6 +35,9 @@ class FoamCandidate:
     # Columns that look like the foam, its outline seen or not; None when its
     # ends come from the width profile alone
     seen: np.ndarray | None = None
+    width: float = 0.0  # its half-width, px
+    support: int = 0  # columns its look was taken from (see match_look)
+    spread: float = float("inf")  # how far those columns differ from its look, grey levels
 
 
 @dataclass
@@ -101,7 +104,64 @@ def _conduit_beside(p: AxialProfiles, pos: float, w_base: float, cfg: DetectionS
     return any(e - s >= need for s, e in runs(cond))
 
 
-def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: float | None = None) -> FoamAnalysis:
+def _line_after(p: AxialProfiles, pos: float, w_base: float, cfg: DetectionSettings) -> bool:
+    """Does a line no thicker than the conduit run on after ``pos`` for most
+    of the stretch _conduit_beside looks at? Over a dark background the
+    conduit shows only as the shine along it, its width measured in places."""
+    need = max(6, int(round(3 * w_base)))
+    start = int(np.ceil(pos)) + 1
+    stop = min(p.length, start + cfg.max_gap_px + 3 * need)
+    if stop - start < need:
+        return False
+    ok = p.valid[start:stop] & ~np.isnan(p.half_width[start:stop])
+    hw = np.nan_to_num(p.half_width[start:stop])
+    thin = p.present[start:stop] & (~ok | (hw <= 1.25 * w_base))
+    return float(thin.mean()) >= LINE_AFTER_FRACTION
+
+
+# How much of the stretch after a foam that line must cover
+LINE_AFTER_FRACTION = 0.6
+# A thick section can hold more than one width (the conduit leading into the
+# foam, the foam itself): it is matched on the thickest that covers this many
+# conduit half-widths of it
+PLATEAU_MIN_WIDTHS = 3.0
+
+
+def _thickest(p: AxialProfiles, s: int, e: int, w_base: float, cfg: DetectionSettings) -> float | None:
+    """The thickest width a thick section from ``s`` to ``e`` holds along a
+    good stretch of it, thicker than the conduit by the foam's ratio; None
+    when there is none to tell apart.
+
+    The conduit leading into the foam can measure thicker than the conduit
+    elsewhere and merge with it into one section; where the foam's width is
+    hidden along much of it, the section's median is the conduit's."""
+    ok = p.valid[s:e] & ~np.isnan(p.half_width[s:e])
+    hw = p.half_width[s:e][ok]
+    least = max(cfg.min_segment_px, int(round(PLATEAU_MIN_WIDTHS * w_base)))
+    if len(hw) < least:
+        return None
+    bins = np.arange(float(hw.min()) - 0.25, float(hw.max()) + 0.75, 0.5)
+    hist, edges = np.histogram(hw, bins)
+    hs = smooth(hist.astype(float), 3)
+    centres = (edges[:-1] + edges[1:]) / 2
+    found = []
+    for i in range(len(hs)):
+        left = hs[i - 1] if i > 0 else -1
+        right = hs[i + 1] if i + 1 < len(hs) else -1
+        if hs[i] >= left and hs[i] > right and centres[i] >= cfg.foam_width_ratio * w_base:
+            near = np.abs(hw / centres[i] - 1.0) <= LOOK_WIDTH_TOLERANCE
+            if near.sum() >= least:
+                level = float(np.median(hw[near]))
+                if all(abs(level / f - 1.0) > LOOK_WIDTH_TOLERANCE for f in found):
+                    found.append(level)
+    return max(found) if found else None
+
+
+def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: float | None = None,
+             taught: bool = False) -> FoamAnalysis:
+    """The foam candidates with ``w_base`` as the conduit's half-width.
+    ``taught``: the foam is chosen by where it was taught (see pick), so
+    candidates that overlap are all kept for that to choose from."""
     ok = p.valid & ~np.isnan(p.half_width)
     t_base = float(np.percentile(p.texture[ok], 40)) + 1e-3
     gap = max(3, int(round(2 * w_base)))
@@ -129,18 +189,19 @@ def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: flo
     for s, e in runs(mask):
         if s <= cfg.edge_margin_px or e >= p.length - cfg.edge_margin_px:
             continue  # touches the ROI end: not the whole foam
-        start = refine_step(score, s - 0.5, win, rising=True)
-        end = refine_step(score, e - 0.5, win, rising=False)
-        r_foam = float(np.median(hw[s:e]))
+        start0 = refine_step(score, s - 0.5, win, rising=True)
+        end0 = refine_step(score, e - 0.5, win, rising=False)
         face_win = max(3, int(round(0.5 * w_base)))
-        start, _ = refine_end_face(p, start, w_base, r_foam, face_win)
-        end, _ = refine_end_face(p, end, w_base, r_foam, face_win)
-        look_ends = match_look(p, start, end, w_base)
-        seen = None
+        r_ref = _thickest(p, s, e, w_base, cfg)
+        r_foam = float(np.median(hw[s:e])) if r_ref is None else r_ref
+        start, _ = refine_end_face(p, start0, w_base, r_foam, face_win)
+        end, _ = refine_end_face(p, end0, w_base, r_foam, face_win)
+        look_ends = match_look(p, start, end, w_base, r_ref)
+        seen, support, spread = None, 0, float("inf")
         if look_ends is not None:
             # The foam reaches as far as it looks like foam, whatever the
             # background does to its width there (a shadow, a dark slot)
-            o_start, o_end, seen = look_ends
+            o_start, o_end, seen, support, spread = look_ends
             start, _ = refine_end_face(p, o_start, w_base, r_foam, face_win)
             end, _ = refine_end_face(p, o_end, w_base, r_foam, face_win)
             if abs(start - o_start) > 2 * face_win:
@@ -161,15 +222,24 @@ def _analyse(p: AxialProfiles, cfg: DetectionSettings, w_base: float, after: flo
         sig_e = look if moved[1] and look is not None else score
         if seen is not None:
             sig_s = sig_e = smooth(seen.astype(float), 3)
+        a, b = max(0, int(np.ceil(start))), min(p.length, int(np.floor(end)) + 1)
+        conduit_after = _conduit_beside(p, end, w_base, cfg, after=True)
+        if not conduit_after and seen is not None:
+            conduit_after = _line_after(p, end, w_base, cfg)
         cands.append(FoamCandidate(
             start=start, end=end,
-            strength=float(score[s:e].sum()),
+            strength=float(score[a:b].sum()) if r_ref is not None else float(score[s:e].sum()),
             contrast_start=step_contrast(sig_s, start, span, rising=True),
             contrast_end=step_contrast(sig_e, end, span, rising=False),
-            conduit_after=_conduit_beside(p, end, w_base, cfg, after=True),
+            conduit_after=conduit_after,
             conduit_before=_conduit_beside(p, start, w_base, cfg, after=False),
             seen=seen,
+            width=r_foam,
+            support=support,
+            spread=spread,
         ))
+    if not taught:
+        cands = _one_each(cands)
     # A small fraction of the strongest section is a blip (a fitting, a mark,
     # a fixture edge), not a foam, however clean its surroundings look.
     if cands:
@@ -195,8 +265,45 @@ LOOK_RATIO = 4.0
 LOOK_MARGIN = 12.0
 
 
-def match_look(p: AxialProfiles, start: float, end: float,
-               w_base: float) -> tuple[float, float, np.ndarray] | None:
+def _one_each(cands: list[FoamCandidate]) -> list[FoamCandidate]:
+    """One candidate for each stretch of the part. The foam's width is seen
+    in pieces, and each piece matched on its own look reaches over much the
+    same stretch. Of two that overlap by most of the shorter:
+
+    * one much thinner than the other is a piece inside it (the foam's shine,
+      its texture where its outline is hidden), and the thicker is kept;
+    * else the one whose look was taken from more columns, unless its look
+      varies far more along them (the foam is one even cylinder; a fixture
+      behind the cable is not).
+    """
+    def better(c, d):
+        if min(c.width, d.width) < THIN_PIECE * max(c.width, d.width):
+            return c.width > d.width
+        if c.spread > UNEVEN * d.spread or d.spread > UNEVEN * c.spread:
+            return c.spread < d.spread
+        return (c.support, c.end - c.start) > (d.support, d.end - d.start)
+
+    kept = []
+    for c in sorted(cands, key=lambda c: c.start):
+        for i, d in enumerate(kept):
+            overlap = min(c.end, d.end) - max(c.start, d.start)
+            if overlap > 0.5 * min(c.end - c.start, d.end - d.start):
+                if better(c, d):
+                    kept[i] = c
+                break
+        else:
+            kept.append(c)
+    return kept
+
+
+# A section under this fraction of another's width, inside it, is a piece of it
+THIN_PIECE = 0.6
+# A look this many times as uneven as another's is not the foam's
+UNEVEN = 2.0
+
+
+def match_look(p: AxialProfiles, start: float, end: float, w_base: float,
+               r_ref: float | None = None) -> tuple[float, float, np.ndarray] | None:
     """Where the foam found between ``start`` and ``end`` really begins and ends.
 
     Its width needs both of its edges, and what lies behind the part can hide
@@ -209,7 +316,11 @@ def match_look(p: AxialProfiles, start: float, end: float,
     made on the straight axis, so a traced centre line that strays off the
     part where its width is not seen does not move it.
 
-    Returns (start, end, the columns that matched), or None when the
+    ``r_ref``: the width of the section to match, when it holds more than
+    one (see _plateaus); by default the median of its width.
+
+    Returns (start, end, the columns that matched, the number of columns its
+    look was taken from, how far those differ from it), or None when the
     candidate has no stretch of clear foam width to take its look from.
     """
     a, b = int(np.ceil(start)), int(np.floor(end))
@@ -217,7 +328,10 @@ def match_look(p: AxialProfiles, start: float, end: float,
         return None
     ok = p.valid & ~np.isnan(p.half_width)
     hw = np.nan_to_num(p.half_width)
-    r_foam = float(np.median(hw[a:b][ok[a:b]])) if ok[a:b].any() else 0.0
+    if r_ref is not None:
+        r_foam = r_ref
+    else:
+        r_foam = float(np.median(hw[a:b][ok[a:b]])) if ok[a:b].any() else 0.0
     if r_foam <= 1.25 * w_base:
         return None
     core = ok & (np.abs(hw / r_foam - 1.0) <= LOOK_WIDTH_TOLERANCE)
@@ -259,7 +373,7 @@ def match_look(p: AxialProfiles, start: float, end: float,
         if s0 <= idx[len(idx) // 2] < e0:
             seen = np.zeros(p.length, bool)
             seen[s0:e0] = True
-            return s0 - 0.5, e0 - 0.5, seen
+            return s0 - 0.5, e0 - 0.5, seen, len(idx), ref
     return None
 
 
@@ -337,21 +451,75 @@ def check_ends(p: AxialProfiles, start: float, end: float,
 
 
 def first_after(cands: list[FoamCandidate], pos: float, w_base: float) -> FoamCandidate | None:
-    """The first foam that starts after ``pos`` (a located cap's tail) and
-    is followed by the conduit; else the first after it. A thicker stretch
-    of conduit can lie between the cap and the foam, and ends at the foam,
-    not at more conduit."""
-    after = [c for c in cands if c.start >= pos - 2 * w_base]
-    if not after:
-        return None
-    followed = [c for c in after if c.conduit_after]
-    return min(followed or after, key=lambda c: c.start)
+    """The first foam that starts after ``pos`` (a located cap's tail).
+
+    A section that runs straight into a thicker one (within that one's
+    diameter) leads into it, as a stretch of thicker conduit leads into the
+    foam, and is passed over for it.
+    """
+    after = sorted((c for c in cands if c.start >= pos - 2 * w_base), key=lambda c: c.start)
+    for c in after:
+        thicker = (1.0 + LOOK_WIDTH_TOLERANCE) * c.width
+        if not any(d.start > c.start + 1 and d.width > thicker and d.start - c.end <= 2 * d.width
+                   for d in after):
+            return c
+    return after[0] if after else None
 
 
-def analyse_foam(p: AxialProfiles, cfg: DetectionSettings, after: float | None = None) -> FoamAnalysis:
+# What a candidate's length outside the taught foam counts against its
+# length inside it, when it is matched to where the foam was taught
+HINT_OUTSIDE_WEIGHT = 0.5
+
+
+def pick(cands: list[FoamCandidate], after: float | None, w_base: float,
+         hint: tuple[float, float] | None = None) -> FoamCandidate | None:
+    """The foam among ``cands``: with ``hint`` (where the foam was taught,
+    from P2 to P3 along the axis), the candidate that lies most on it, or
+    None when none does; else the first after a located cap's tail ``after``
+    (see first_after), or the best.
+
+    The hint only tells which thick stretch is the foam, not how long it is:
+    a foam shorter or longer than the one taught (a bad part, or the same
+    part number with another foam) lies on it as well and is measured as it
+    is. Only how far a candidate reaches outside the taught foam counts
+    against it, half as much as what lies on it, so that a thick stretch
+    the foam has merged with (conduit, a fitting) loses to the foam alone,
+    and one that lies off the foam never matches."""
+    if hint is not None:
+        lo, hi = hint
+
+        def fit(c):
+            on = min(c.end, hi) - max(c.start, lo)
+            if on <= 0:
+                return -np.inf
+            return on - HINT_OUTSIDE_WEIGHT * ((c.end - c.start) - on)
+        on_it = [c for c in cands if fit(c) > 0]
+        if not on_it:
+            return None
+        best = max(on_it, key=fit)
+        # A piece of the foam can lie on the taught stretch better than the
+        # whole of a foam longer than taught: of the candidates on the same
+        # stretch at the foam's width, the one whose look was taken from the
+        # most columns is the whole foam.
+        same = [c for c in on_it
+                if min(c.end, best.end) - max(c.start, best.start)
+                > 0.5 * min(c.end - c.start, best.end - best.start)]
+        # what is much thinner than the thickest there is a piece inside it
+        # (its shine, its texture where its outline is hidden)
+        thickest = max(c.width for c in same)
+        same = [c for c in same if c.width >= THIN_PIECE * thickest]
+        return max(same, key=lambda c: (c.support, fit(c)))
+    if after is None:
+        return cands[0] if cands else None
+    return first_after(cands, after, w_base)
+
+
+def analyse_foam(p: AxialProfiles, cfg: DetectionSettings, after: float | None = None,
+                 hint: tuple[float, float] | None = None) -> FoamAnalysis:
     """``after``: position of a located cap's tail; the conduit width is then
     the one that makes the first foam after the cap a complete foam (the
     bare wire between cap and foam can be thinner than the conduit).
+    ``hint``: where the foam was taught (see pick).
 
     Each width level is tried as the conduit, thinnest first. The conduit
     runs on after the foam, while a level thinner than the conduit finds its
@@ -360,28 +528,27 @@ def analyse_foam(p: AxialProfiles, cfg: DetectionSettings, after: float | None =
     conduit follows the foam (``CONDUIT_RUN_RATIO`` half-widths, or most of
     what is left of the ROI when the foam ends near it).
     """
-    fallback = None
+    fallback = found = None
     for w_base in width_levels(p):
-        a = _analyse(p, cfg, w_base)
-        if not a.candidates:
-            c = None
-        else:
-            c = a.candidates[0] if after is None else first_after(a.candidates, after, w_base)
+        a = _analyse(p, cfg, w_base, taught=hint is not None)
+        c = pick(a.candidates, after, w_base, hint)
         if after is not None and c is None:
             # The cap and the foam may have merged into one thick stretch
             # (bands and fixtures between them): cut it at the cap's tail.
             # Only then: a cap longer than the taught one continues past the
             # tail, and that piece must not become a foam.
-            a = _analyse(p, cfg, w_base, after)
-            c = first_after(a.candidates, after, w_base) if a.candidates else None
+            a = _analyse(p, cfg, w_base, after, taught=hint is not None)
+            c = pick(a.candidates, after, w_base, hint)
         if c is not None and c.conduit_after:
             left = p.length - cfg.edge_margin_px - c.end
             need = min(CONDUIT_RUN_RATIO * w_base, 0.8 * left)
             if conduit_run_after(p, c.end, w_base, cfg) >= need:
                 return a
+        if found is None and c is not None:
+            found = a       # a foam, if not one followed by conduit
         if fallback is None or (a.candidates and not fallback.candidates):
             fallback = a
-    return fallback
+    return found if hint is not None and found is not None else fallback
 
 
 CONDUIT_RUN_RATIO = 10.0

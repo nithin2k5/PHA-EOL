@@ -4841,9 +4841,13 @@ def _size_mismatch_ok(win, cam, cam_name, frame):
 # Optical measurement: calibration, teach and test
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# The two boxes of an optical teach, and how each is drawn while the other is edited
+# The boxes of an optical teach, and how each is drawn while another is edited
 _OPTICAL_BOXES = {"area": ("Inspection area", "AREA", OK_GREEN),
-                  "cap": ("Cap", "CAP", ui.ACCENT_FILL)}
+                  "cap": ("Cap", "CAP", ui.ACCENT_FILL),
+                  "foam": ("Foam", "FOAM", WARN)}
+# The order they are drawn in, and what each one's button says
+_OPTICAL_BOX_ORDER = ("area", "cap", "foam")
+_OPTICAL_BOX_NAMES = {"area": "inspection area", "cap": "cap box", "foam": "foam box"}
 
 
 def _open_optical_scale(parent, check):
@@ -5115,7 +5119,7 @@ def _open_optical_teach(parent, check, part_number=None):
     alive = {"v": True}
     # The frames being taught from, the two boxes, which is being drawn, and
     # the last measurement
-    state = {"frames": None, "area": None, "cap": None, "mode": "area", "result": None,
+    state = {"frames": None, "area": None, "cap": None, "foam": None, "mode": "area", "result": None,
              "why": None, "busy": False, "seq": 0, "running": False, "saving": False}
     out = {"saved": None}
 
@@ -5193,9 +5197,18 @@ def _open_optical_teach(parent, check, part_number=None):
     tk.Label(side_row, text="end", bg=BG, fg=TXT_DIM, font=(FONT, 11)).pack(side="left")
     cap_note = _rail_note(s4, "")
 
-    s5, b5 = _step(rail, 5, "Limits (mm)")
-    _rail_note(s5, "From the part's drawing, not from what the camera measures.")
-    grid = tk.Frame(s5, bg=BG)
+    s5, b5 = _step(rail, 5, "Foam")
+    _rail_note(s5, "Draw a box around the foam, a little past both its ends. It tells "
+                   "the foam from what else looks thick along the cable (a fitting, the "
+                   "hoses behind it); P2 and P3 are still found on the foam itself.")
+    btn_foam = _btn(s5, "Draw the foam box", BTN_NEUTRAL, pady=4,
+                    command=lambda: _set_mode("foam"))
+    btn_foam.pack(anchor="w", pady=(6, 0))
+    foam_note = _rail_note(s5, "")
+
+    s6, b6 = _step(rail, 6, "Limits (mm)")
+    _rail_note(s6, "From the part's drawing, not from what the camera measures.")
+    grid = tk.Frame(s6, bg=BG)
     grid.pack(fill="x", pady=(6, 0))
     for c, text in enumerate(("", "Minimum", "Maximum")):
         tk.Label(grid, text=text, bg=BG, fg=TXT_DIM, font=(FONT, 10)).grid(
@@ -5211,14 +5224,14 @@ def _open_optical_teach(parent, check, part_number=None):
             ttk.Entry(grid, textvariable=var, width=8, font=(FONT, 11)).grid(
                 row=r, column=c, sticky="w", padx=(0, 6), pady=2)
             lim_vars[k] = var
-    lim_note = _rail_note(s5, "")
+    lim_note = _rail_note(s6, "")
 
-    s6, b6 = _step(rail, 6, "Measured on this part")
-    meas_a = tk.Label(s6, text="A  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
+    s7, b7 = _step(rail, 7, "Measured on this part")
+    meas_a = tk.Label(s7, text="A  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
     meas_a.pack(fill="x")
-    meas_b = tk.Label(s6, text="B  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
+    meas_b = tk.Label(s7, text="B  —", bg=BG, fg=TXT_DIM, font=(MONO, 16, "bold"), anchor="w")
     meas_b.pack(fill="x")
-    meas_note = _rail_note(s6, "")
+    meas_note = _rail_note(s7, "")
 
     # ── Behaviour ──────────────────────────────────────────────────────────
 
@@ -5259,17 +5272,20 @@ def _open_optical_teach(parent, check, part_number=None):
         return (state["area"] is not None and state["cap"] is not None
                 and optical_check.box_inside(state["cap"], state["area"]))
 
+    def _foam_inside():
+        return (state["area"] is not None and state["foam"] is not None
+                and optical_check.box_inside(state["foam"], state["area"]))
+
     def _set_mode(mode):
-        """Edit the inspection area or the cap box; the other is shown dashed."""
+        """Edit one box; the others are shown dashed."""
         state["mode"] = mode
-        other = "cap" if mode == "area" else "area"
-        _, label, colour = _OPTICAL_BOXES[other]
-        view.set_frames([(state[other], colour, label)] if state[other] else [])
+        view.set_frames([(state[m], _OPTICAL_BOXES[m][2], _OPTICAL_BOXES[m][1])
+                         for m in _OPTICAL_BOX_ORDER if m != mode and state[m]])
         view.set_accent(_OPTICAL_BOXES[mode][2])
         view.set_roi(state[mode], notify=False)
-        for b, m in ((btn_area, "area"), (btn_cap, "cap")):
+        for b, m in ((btn_area, "area"), (btn_cap, "cap"), (btn_foam, "foam")):
             b.configure(text=("●  Drawing the %s" if m == mode else "Draw the %s")
-                        % ("inspection area" if m == "area" else "cap box"))
+                        % _OPTICAL_BOX_NAMES[m])
         _refresh()
 
     def _within(value, lo, hi):
@@ -5285,7 +5301,7 @@ def _open_optical_teach(parent, check, part_number=None):
             for lbl, n in ((meas_a, "A"), (meas_b, "B")):
                 lbl.config(text="%s  —" % n, fg=TXT_DIM)
             meas_note.config(text=state["why"] or
-                             "Measured as soon as the inspection area and the cap are drawn.",
+                             "Measured as soon as the inspection area, the cap and the foam are drawn.",
                              fg=WARN if state["why"] else TXT_FAINT)
             return
         if res.judgement == "ERROR":
@@ -5318,6 +5334,7 @@ def _open_optical_teach(parent, check, part_number=None):
             "Good part": state["frames"] is not None,
             "Area": state["area"] is not None,
             "Cap": _cap_inside(),
+            "Foam": _foam_inside(),
             "Limits": _limits() is not None,
             "Measured": res is not None and res.judgement != "ERROR" and not state["busy"],
         }
@@ -5328,7 +5345,7 @@ def _open_optical_teach(parent, check, part_number=None):
         gates = _gates()
         checklist.config(text="  ".join(("✓ " if ok else "○ ") + n for n, ok in gates.items()))
         _set_btn_enabled(btn_save, all(gates.values()) and not state["saving"])
-        for badge, ok in zip((b1, b2, b3, b4, b5, b6), gates.values()):
+        for badge, ok in zip((b1, b2, b3, b4, b5, b6, b7), gates.values()):
             badge.config(bg=OK_GREEN if ok else ui.SUBTLE, fg=ui.TEXT_ON_DARK if ok else TXT)
         if not reteach:
             pno = ent_pno.get().strip()
@@ -5345,6 +5362,9 @@ def _open_optical_teach(parent, check, part_number=None):
                             fg=WARN)
         else:
             cap_note.config(text="", fg=TXT_FAINT)
+        foam_note.config(text="The foam box must lie inside the inspection area."
+                         if state["foam"] is not None and state["area"] is not None
+                         and not _foam_inside() else "", fg=WARN)
         lim_note.config(text=_limits_why(), fg=WARN)
         if state["frames"] is None:
             banner.config(text="Capture a good part")
@@ -5352,9 +5372,13 @@ def _open_optical_teach(parent, check, part_number=None):
             banner.config(text="Draw the inspection area around the whole cable")
         elif state["mode"] == "cap" and state["cap"] is None:
             banner.config(text="Draw the cap box: tightly around the cap, from its tip")
-        elif not gates["Area"] or not gates["Cap"]:
-            banner.config(text="Draw the %s too" % ("inspection area" if not gates["Area"]
-                                                    else "cap box inside the inspection area"))
+        elif state["mode"] == "foam" and state["foam"] is None:
+            banner.config(text="Draw the foam box: around the foam, a little past both ends")
+        elif not gates["Area"] or not gates["Cap"] or not gates["Foam"]:
+            banner.config(text="Draw the %s too" % (
+                "inspection area" if not gates["Area"] else
+                "cap box inside the inspection area" if not gates["Cap"] else
+                "foam box inside the inspection area"))
         elif not gates["Limits"]:
             banner.config(text="Type A's and B's minimum and maximum")
         elif not gates["Measured"]:
@@ -5378,7 +5402,7 @@ def _open_optical_teach(parent, check, part_number=None):
         is measured when it ends, rather than starting another beside it."""
         state["seq"] += 1
         state["why"] = None
-        if state["frames"] is None or not _cap_inside():
+        if state["frames"] is None or not _cap_inside() or not _foam_inside():
             state["busy"] = False
             _show_measured(None)
             return
@@ -5390,6 +5414,7 @@ def _open_optical_teach(parent, check, part_number=None):
         state["running"] = True
         seq = state["seq"]
         frames, area, cap_box = state["frames"], dict(state["area"]), dict(state["cap"])
+        foam = {"box": dict(state["foam"])}
         side, limits = side_var.get(), _limits()
         res = {}
 
@@ -5399,7 +5424,7 @@ def _open_optical_teach(parent, check, part_number=None):
             except ValueError as e:
                 res["why"] = str(e)
                 return
-            res["r"] = check.measure(frames, area, side, cap, limits)
+            res["r"] = check.measure(frames, area, side, cap, limits, foam=foam)
 
         worker = threading.Thread(target=_work, daemon=True)
         worker.start()
@@ -5427,6 +5452,8 @@ def _open_optical_teach(parent, check, part_number=None):
         if final:
             if mode == "area" and roi is not None and state["cap"] is None:
                 _set_mode("cap")        # the cap is drawn next
+            elif mode == "cap" and roi is not None and state["foam"] is None:
+                _set_mode("foam")       # and then the foam
             side = _side_of_cap() if mode == "cap" else None
             if side is not None and side != side_var.get():
                 side_var.set(side)      # measures again, through its trace
@@ -5438,7 +5465,10 @@ def _open_optical_teach(parent, check, part_number=None):
         if (state["area"] is None and state["cap"] is None and previous
                 and tuple(previous["frame_size"]) == (w, h)):
             state["area"], state["cap"] = dict(previous["roi"]), dict(previous["cap_box"])
-            _set_mode(state["mode"])
+            if previous.get("foam_box"):
+                state["foam"] = dict(previous["foam_box"])
+            # A part taught before the foam box was asked for: it is drawn next
+            _set_mode(state["mode"] if state["foam"] else "foam")
         _measure()
 
     source = _FrameSource(win, view, bar, frame_lbl, cam, cam_name, _on_frame,
@@ -5470,7 +5500,7 @@ def _open_optical_teach(parent, check, part_number=None):
         _set_btn_enabled(btn_cancel, False)
         win.config(cursor="watch")
         args = (pno, state["frames"], dict(state["area"]), dict(state["cap"]),
-                side_var.get(), lim)
+                side_var.get(), lim, dict(state["foam"]))
         done = {}
 
         def _work():

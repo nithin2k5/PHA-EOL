@@ -382,14 +382,14 @@ class OpticalCheck:
     # ── Measuring ───────────────────────────────────────────────────────────
 
     def measure(self, frames, roi: dict, side: str, cap: dict, limits: Optional[dict] = None,
-                part_number: str = "") -> OpticalResult:
+                part_number: str = "", foam: Optional[dict] = None) -> OpticalResult:
         """Measure `frames` (averaged) in the inspection area `roi` with the
         taught cap `cap` (a library entry), judged against `limits`; without
         limits the lengths are measured but not judged."""
         with _ENGINE_LOCK:
-            return self._measure(frames, roi, side, cap, limits, part_number)
+            return self._measure(frames, roi, side, cap, limits, part_number, foam)
 
-    def _measure(self, frames, roi, side, cap, limits, part_number) -> OpticalResult:
+    def _measure(self, frames, roi, side, cap, limits, part_number, foam=None) -> OpticalResult:
         start = time.time()
 
         def _error(msg: str, frame=None, inspection=None) -> OpticalResult:
@@ -430,7 +430,7 @@ class OpticalCheck:
             t.cap_min_mm, t.foam_min_mm = 0.0, 0.0
             t.cap_max_mm = t.foam_max_mm = 1e9
         try:
-            res = MeasurementEngine(settings, cal).inspect(frame, self.source)
+            res = MeasurementEngine(settings, cal, foam).inspect(frame, self.source)
         except Exception as e:      # the engine never should: a fault is an ERROR, not a crash
             return _error("Measurement failed: %s" % e, frame)
 
@@ -472,8 +472,13 @@ class OpticalCheck:
             return library_entry(crop, frame.shape[1])
 
     def teach(self, part_number: str, frames, roi: dict, cap_box: dict, side: str,
-              limits: dict) -> Tuple[dict, OpticalResult]:
+              limits: dict, foam_box: Optional[dict] = None) -> Tuple[dict, OpticalResult]:
         """Measure a good part with these settings and save them.
+
+        `foam_box`, drawn around the foam, tells the foam from whatever else
+        along the cable looks thick (a stretch of conduit, a fitting, hoses
+        crossing it); where the foam was found is kept, as distances from the
+        cap's tip, for the line to find it there again.
 
         Refused when the part can't be measured; a part measured outside its
         limits is saved, as the operator has been asked to confirm it.
@@ -484,9 +489,12 @@ class OpticalCheck:
             raise ValueError(check_limits(limits))
         if not box_inside(cap_box, roi):
             raise ValueError("The cap box must lie inside the inspection area.")
+        if foam_box is not None and not box_inside(foam_box, roi):
+            raise ValueError("The foam box must lie inside the inspection area.")
         with _ENGINE_LOCK:
             cap = self.cap_entry(frames, cap_box)
-            result = self.measure(frames, roi, side, cap, limits, part_number)
+            result = self.measure(frames, roi, side, cap, limits, part_number,
+                                  foam={"box": foam_box} if foam_box else None)
         if result.judgement == "ERROR":
             raise ValueError("The good part could not be measured: %s" % result.error)
         h, w = frames[0].shape[:2]
@@ -497,6 +505,10 @@ class OpticalCheck:
                  "limits": {k: float(limits[k]) for k in LIMIT_KEYS},
                  "taught_a_mm": round(result.a_mm, 3), "taught_b_mm": round(result.b_mm, 3),
                  "created": datetime.now().isoformat(timespec="seconds")}
+        if foam_box:
+            s1, s2, s3 = result.inspection.details["s"]
+            model["foam_box"] = {k: int(foam_box[k]) for k in ("x", "y", "width", "height")}
+            model["foam_offsets_px"] = [round(s2 - s1, 1), round(s3 - s1, 1)]
         self.save_model(model)
         return model, result
 
@@ -533,8 +545,10 @@ class OpticalCheck:
             return _error(f"This picture is {w}x{h}, but this part was taught at "
                           f"{fw}x{fh}.", frames)
 
+        offsets = model.get("foam_offsets_px")
         result = self.measure(frames, model["roi"], model["cap_side"], model["cap"],
-                              model["limits"], part_number)
+                              model["limits"], part_number,
+                              foam={"offsets": offsets} if offsets else None)
         result.processing_time_ms = int((time.time() - start) * 1000)
         print(f"[OPTICAL] {part_number}: {result.judgement} "
               f"({result.seen or result.error}, {result.processing_time_ms} ms)")

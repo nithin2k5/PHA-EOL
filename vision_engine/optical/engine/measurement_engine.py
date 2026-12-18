@@ -21,7 +21,7 @@ from .cap_detector import cap_from_match, detect_cap
 from .cap_reference import CapReference, CapSearch
 from .component_detector import Axis, ComponentDetector, DetectionError
 from .config import AppSettings, ToleranceSettings
-from .foam_detector import analyse_foam, first_after
+from .foam_detector import analyse_foam, pick
 from .image_processor import ImageProcessor, roi_to_pixels, to_bgr
 from .image_validator import check_image_size, check_quality, validate_boundaries
 
@@ -78,7 +78,12 @@ def classify(value: float | None, lo: float | None, hi: float | None) -> Status:
 
 
 class MeasurementEngine:
-    def __init__(self, settings: AppSettings, calibration: CalibrationData):
+    def __init__(self, settings: AppSettings, calibration: CalibrationData, foam: dict | None = None):
+        """``foam``: where the foam is, as taught: {"box": {x, y, width,
+        height}} drawn around it in the image, or {"offsets": (to P2, to P3)}
+        in px along the cable from the cap's tip. The foam is then the
+        candidate that lines up with it, and never another."""
+        self.foam = foam
         self.settings = settings
         self.calibration = calibration
         self.cfg = settings.detection
@@ -176,7 +181,8 @@ class MeasurementEngine:
         s_tip = s_tail = None
         if match is not None:
             s_tip, s_tail = axis.project(match.tip)[0], axis.project(match.tail)[0]
-        foam = analyse_foam(prof, cfg, s_tail)
+        hint = self._foam_hint(axis, s_tip)
+        foam = analyse_foam(prof, cfg, s_tail, hint)
         w_base = foam.conduit_half_width
         res.marker_half_px = float(max(15.0, 4.0 * w_base))
         res.details.update(conduit_half_width_px=w_base, profiles=prof, foam_score=foam.score,
@@ -189,7 +195,10 @@ class MeasurementEngine:
         expected = self._expected_cap_px()
         if match is not None:
             # The measured foam is the first one after the cap.
-            cand = first_after(foam.candidates, s_tail, w_base)
+            cand = pick(foam.candidates, s_tail, w_base, hint)
+            if cand is None and hint is not None:
+                raise DetectionError("The foam was not found where it was taught: check that the part "
+                                     "lies in the fixture as taught and the foam is in view.")
             if cand is None:
                 raise DetectionError("No foam found after the cap inside the region of interest.")
             cap = cap_from_match(prof, s_tip, s_tail, cand.start, w_base, cfg, expected)
@@ -251,6 +260,21 @@ class MeasurementEngine:
                           f"{cfg.min_confidence:.0%}. Use manual correction or improve the image.")
         res.errors.extend(errors)
         res.accepted = not errors
+
+    def _foam_hint(self, axis: Axis, s_tip: float | None) -> tuple[float, float] | None:
+        """Where the foam was taught, from P2 to P3 along ``axis``, or None."""
+        if not self.foam:
+            return None
+        box = self.foam.get("box")
+        if box:
+            x0, y0 = box["x"], box["y"]
+            x1, y1 = x0 + box["width"], y0 + box["height"]
+            s = [axis.project((x, y))[0] for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))]
+            return min(s), max(s)
+        offsets = self.foam.get("offsets")
+        if offsets and s_tip is not None:
+            return s_tip + float(offsets[0]), s_tip + float(offsets[1])
+        return None
 
     def _expected_cap_px(self) -> tuple[float, float] | None:
         """Generous pixel window for the cap length, from limits and scale."""
