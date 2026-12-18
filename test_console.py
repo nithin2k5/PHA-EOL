@@ -126,6 +126,7 @@ class LiveCameraView(tk.Frame):
         self.held = None
         self.photo = None
         self.note = "Camera not set up"
+        self.shown_count = None     # frames_read() of the stream's frame on screen
         self.after(self.REFRESH_MS, self.refresh)
 
     def set_status(self, text, fill):
@@ -135,6 +136,7 @@ class LiveCameraView(tk.Frame):
         """Show this camera stream; with None, show `note` instead."""
         self.stream = stream
         self.note = note
+        self.shown_count = None
 
     def hold(self, frame):
         """Keep showing `frame`, the one a check judged, until resume()."""
@@ -144,6 +146,7 @@ class LiveCameraView(tk.Frame):
 
     def resume(self):
         self.held = None
+        self.shown_count = None     # the stream's picture is no longer on screen
 
     def current(self):
         """The frame on screen: the one held, else the stream's latest, else None."""
@@ -154,10 +157,14 @@ class LiveCameraView(tk.Frame):
     def refresh(self):
         if not self.winfo_exists():
             return
-        if self.held is None:
+        # Draw a frame only when the camera has delivered a new one: redrawing
+        # the same picture on every tick kept the window's thread busy.
+        count = self.stream.frames_read() if self.stream is not None else None
+        if self.held is None and (count is None or count != self.shown_count):
             frame = self.stream.latest() if self.stream is not None else None
             if frame is not None:
-                self.show(frame)
+                if self.show(frame):
+                    self.shown_count = count
             elif self.stream is None or not self.stream.is_alive():
                 self.photo = None
                 self.picture.configure(
@@ -165,15 +172,18 @@ class LiveCameraView(tk.Frame):
         self.after(self.REFRESH_MS, self.refresh)
 
     def show(self, frame):
-        """Fit a BGR frame into the box, keeping its shape."""
+        """Fit a BGR frame into the box, keeping its shape. False when the box
+        has no size yet."""
         w, h = self.picture.winfo_width(), self.picture.winfo_height()
         if w < 10 or h < 10:
-            return
+            return False
         scale = min(w / frame.shape[1], h / frame.shape[0])
         size = (max(1, int(frame.shape[1] * scale)), max(1, int(frame.shape[0] * scale)))
-        rgb = Image.fromarray(frame[..., ::-1].copy())     # BGR to RGB
-        self.photo = ImageTk.PhotoImage(rgb.resize(size, Image.Resampling.BILINEAR))
+        # Shrink first, then swap BGR to RGB, so the work is on the small picture
+        small = cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
         self.picture.configure(image=self.photo, text="")
+        return True
 
 
 class FooterMessage(tk.Label):
@@ -2738,7 +2748,7 @@ class EOLTesterGUI:
     def get_database_connection(self):
         """Get MySQL database connection"""
         try:
-            connection = mysql.connector.connect(**self.db_config)
+            connection = db.connect()
             return connection
         except mysql.connector.Error as e:
             print(f"Database connection error: {e}")

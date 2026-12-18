@@ -135,7 +135,7 @@ class LoginForm(tk.Toplevel):
     def load_employees(self):
         """Pre-load active employees into memory. False means database is unreachable."""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT EMPLOYEE_NUMBER, PASSWORD

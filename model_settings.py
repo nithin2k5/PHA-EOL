@@ -942,7 +942,7 @@ class WorkspaceApp:
             part_number = self.textboxes["Part Number"].get()
             
             # Update database
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             query = """
@@ -1251,7 +1251,7 @@ class WorkspaceApp:
                 self.part_list_tree.delete(item)
             
             # Connect to database using existing config
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             # Fetch all records from TBL_MODEL_MASTER
@@ -1378,7 +1378,7 @@ class WorkspaceApp:
             alc_code = self.entry_value("ALC Code")
             
             # Enhanced duplicate check and edit mode validation
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("SELECT MM_PART_NUMBER FROM TBL_MODEL_MASTER WHERE MM_PART_NUMBER = %s", (part_number,))
             existing = cursor.fetchone()
@@ -1510,7 +1510,7 @@ class WorkspaceApp:
     def insert_model_master(self, data, specifications=None):
         """Insert new model master record with specifications"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             part_number = data[0]
@@ -1590,7 +1590,7 @@ class WorkspaceApp:
     def update_model_master(self, data, specifications=None):
         """Update existing model master record with specifications"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             part_number = data[0]
@@ -1749,7 +1749,7 @@ class WorkspaceApp:
     def check_part_exists(self, part_number):
         """Check if a part number already exists in the database"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("SELECT MM_PART_NUMBER FROM TBL_MODEL_MASTER WHERE MM_PART_NUMBER = %s", (part_number,))
             result = cursor.fetchone()
@@ -1763,7 +1763,7 @@ class WorkspaceApp:
     def delete_specifications(self, part_number):
         """Delete all specifications for a given part number"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("DELETE FROM TBL_MODEL_SPECIFICATION WHERE MS_PART_NUMBER = %s", (part_number,))
             conn.commit()
@@ -1827,7 +1827,7 @@ class WorkspaceApp:
     def load_label_positions(self, part_number):
         """Load and place labels on the image"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             query = """
@@ -2037,7 +2037,7 @@ class WorkspaceApp:
         self._set_button_state("DELETE", True)
 
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor(dictionary=True)  # Use dictionary cursor for easier access
             
             # Fetch record from database with explicit column names
@@ -2211,7 +2211,7 @@ class WorkspaceApp:
     def load_specifications(self, part_number):
         """Load specifications for the selected part"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor(dictionary=True)  # Use dictionary cursor
             
             # Query with explicit column names
@@ -2323,7 +2323,7 @@ class WorkspaceApp:
             return
         
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             
             # Delete from TBL_MODEL_SPECIFICATION

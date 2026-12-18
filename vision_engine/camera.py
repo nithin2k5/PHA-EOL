@@ -331,6 +331,10 @@ class CameraStream:
 
     # ── frames ──────────────────────────────────────────────────────────────
 
+    def frames_read(self) -> int:
+        """How many frames the device has delivered, to tell a new one from the last."""
+        return self._frames_read
+
     def latest(self) -> Optional[np.ndarray]:
         """Most recent frame without waiting, or None if none captured yet."""
         with self._frame_lock:

@@ -328,7 +328,7 @@ class AdminConsole:
     def load_records(self):
         """Load every employee, then show those matching the search box."""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT EMPLOYEE_FULL_NAME, EMPLOYEE_NUMBER, DESIGNATION,
@@ -376,7 +376,7 @@ class AdminConsole:
             return
         emp_number = selected[0]
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT EMPLOYEE_FULL_NAME, EMPLOYEE_NUMBER, MOBILE_NUMBER,
@@ -461,7 +461,7 @@ class AdminConsole:
             return
 
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 INSERT INTO EMPLOYEE_INFO (
@@ -511,7 +511,7 @@ class AdminConsole:
         parameters.append(self.editing)
 
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("UPDATE EMPLOYEE_INFO SET " + ", ".join(columns) +
                            " WHERE EMPLOYEE_NUMBER = %s", tuple(parameters))
@@ -545,7 +545,7 @@ class AdminConsole:
             return
 
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("DELETE FROM EMPLOYEE_INFO WHERE EMPLOYEE_NUMBER = %s",
                            (self.editing,))
@@ -610,7 +610,7 @@ class AdminConsole:
             end_date = datetime.now()
             start_date = end_date - timedelta(days=90)  # 3 months
 
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT
@@ -718,7 +718,7 @@ class AdminConsole:
             self.machine_id = machine_id
             self.show_save_state()
 
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
             cursor.execute("""
                 UPDATE EMPLOYEE_INFO

@@ -16,7 +16,10 @@ missing tables. Existing tables are only altered to add the columns listed
 in ADDED_COLUMNS.
 """
 
+import threading
+
 import mysql.connector
+from mysql.connector import errors, pooling
 
 HOST = 'localhost'
 PORT = 3306
@@ -41,8 +44,52 @@ def get_config(**overrides):
     return config
 
 
+# Opening a MySQL connection takes about 100 ms with the pure Python driver,
+# and the consoles open one for every query, many of them on the window's
+# thread. A small pool keeps a few open; close() hands one back to the pool
+# instead of closing it, and the pool reconnects one the server has dropped.
+POOL_SIZE = 4
+CONNECTION_TIMEOUT = 5
+
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def _pooled_connection():
+    """A connection from the pool, or None when the pool has none free."""
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = pooling.MySQLConnectionPool(
+                pool_name='eol', pool_size=POOL_SIZE, pool_reset_session=True,
+                **get_config(connection_timeout=CONNECTION_TIMEOUT))
+    try:
+        return _pool.get_connection()
+    except errors.PoolError:
+        return None
+
+
+def warm_pool():
+    """Open the pool's connections ahead of the first query."""
+    try:
+        conn = _pooled_connection()
+        if conn is not None:
+            conn.close()
+    except mysql.connector.Error as err:
+        print(f"Database pool could not be opened: {err}")
+
+
 def connect(**overrides):
-    """Open a connection. Extra keyword arguments are passed to the driver."""
+    """Open a connection. Extra keyword arguments are passed to the driver.
+
+    Without them the connection comes from the shared pool; call close() on
+    it as usual to give it back.
+    """
+    if not overrides or set(overrides) == {'connection_timeout'}:
+        conn = _pooled_connection()
+        if conn is not None:
+            return conn
+        overrides.setdefault('connection_timeout', CONNECTION_TIMEOUT)
     return mysql.connector.connect(**get_config(**overrides))
 
 
@@ -281,7 +328,7 @@ def init_database(raise_on_error=False):
     try:
         ensure_database()
 
-        conn = connect()
+        conn = mysql.connector.connect(**get_config())
         try:
             cursor = conn.cursor()
             for name, statement in SCHEMA:
@@ -291,6 +338,9 @@ def init_database(raise_on_error=False):
             cursor.close()
         finally:
             conn.close()
+        # Open the pool's connections now, off the window's thread, so the
+        # first page to query does not wait for them
+        threading.Thread(target=warm_pool, daemon=True).start()
         return True
 
     except mysql.connector.Error as err:

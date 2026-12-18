@@ -429,7 +429,7 @@ class DataConsole:
     def load_part_numbers(self):
         """Load part numbers from TBL_MODEL_MASTER into combobox"""
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
 
             cursor.execute("SELECT MM_PART_NUMBER FROM TBL_MODEL_MASTER ORDER BY MM_PART_NUMBER")
@@ -472,7 +472,7 @@ class DataConsole:
 
         conn = None
         try:
-            conn = mysql.connector.connect(**self.db_config)
+            conn = db.connect()
             cursor = conn.cursor()
 
             # Build query with dynamic filters for TBL_TEST_RESULTS

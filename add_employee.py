@@ -7,7 +7,7 @@ machine_id = config.get('MACHINE_ID', 'M1')
 db_config = db.get_config()
 
 try:
-    conn = mysql.connector.connect(**db_config)
+    conn = db.connect()
     cursor = conn.cursor()
     
     # Check if we need to create the table first (though adminconsole.init_database likely did it)
