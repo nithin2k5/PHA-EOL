@@ -252,9 +252,9 @@ def compute_scale(frame: np.ndarray, box: Optional[dict], method: str, value_mm:
         p1, p2 = box_line(box)
     length_px = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
     if length_px < MIN_SCALE_PX:
-        raise ValueError("The %s only %d pixels long. Use a longer stretch, at least %d pixels."
+        raise ValueError("The %s only %d pixels %s. Use a longer stretch, at least %d pixels."
                          % ("points are" if method == "points" else "box is", length_px,
-                            MIN_SCALE_PX))
+                            "apart" if method == "points" else "long", MIN_SCALE_PX))
     try:
         if method in ("length", "points"):
             mm_per_px, _ = scale_from_points(p1, p2, value_mm)
