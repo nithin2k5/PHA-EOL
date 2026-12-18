@@ -12,6 +12,7 @@ logs/operator_actions.log
 
 # What each camera scan tried - local to each machine
 logs/camera_scan.log
+logs/crash.log
 
 # Camera pictures kept with each test - local to each machine
 vision_captures/

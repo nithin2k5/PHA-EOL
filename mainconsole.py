@@ -6,6 +6,33 @@ import os
 os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 import sys
+import faulthandler
+import time as _time
+
+
+def _record_crashes():
+    """Have a crash inside OpenCV, Tk or another native library write each
+    thread's Python stack to logs/crash.log, which otherwise ends the program
+    with no more than "Segmentation fault". Each start adds a line, so a
+    crash can be told apart from the runs before it."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    path = os.path.join(folder, "crash.log")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
+            os.remove(path)     # keep it small; the latest runs are the ones wanted
+        log = open(path, "a", buffering=1, encoding="utf-8")
+        log.write("--- EOL Tester started %s\n" % _time.strftime("%Y-%m-%d %H:%M:%S"))
+        faulthandler.enable(file=log, all_threads=True)
+        return log      # kept open: faulthandler writes to it as the program dies
+    except OSError as e:
+        print(f"Crashes will not be logged: {e}")
+        faulthandler.enable()
+        return None
+
+
+if __name__ == "__main__":
+    _crash_log = _record_crashes()
 
 
 def _already_running():
