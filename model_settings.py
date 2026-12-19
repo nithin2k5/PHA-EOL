@@ -114,19 +114,26 @@ class WorkspaceApp:
         self.create_workspace()
 
     def create_header(self):
-        # Header frame
-        header_frame = tk.Frame(self.main_container, height=100)
-        header_frame.pack(fill=tk.X, padx=5, pady=5)
-        
-        # Labels frame
-        self.labels_frame = tk.Frame(header_frame)
+        # A rounded strip: the label tray on the left, the image buttons on
+        # the right
+        header_card = ui.ctk_card(self.main_container)
+        header_card.pack(fill=tk.X, padx=10, pady=(8, 2))
+        header_frame = tk.Frame(header_card, bg=ui.SURFACE)
+        header_frame.pack(fill=tk.X, padx=ui.PAD_LARGE, pady=ui.PAD)
+
+        tk.Label(header_frame, text="LABELS", bg=ui.SURFACE, fg=ui.TEXT_MUTED,
+                 font=(ui.FONT_FAMILY, 10, 'bold')).pack(side=tk.LEFT, padx=(0, ui.PAD))
+
+        # Labels frame. Holds the label chips and nothing else: dragging
+        # tells a chip from a placed label by this parent.
+        self.labels_frame = tk.Frame(header_frame, bg=ui.SURFACE)
         self.labels_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        
+
         # Create moveable labels
         self.create_moveable_labels()
-        
+
         # Buttons frame
-        self.buttons_frame = tk.Frame(header_frame)
+        self.buttons_frame = tk.Frame(header_frame, bg=ui.SURFACE)
         self.buttons_frame.pack(side=tk.RIGHT)
         
         # Create buttons
@@ -144,32 +151,42 @@ class WorkspaceApp:
         self.quadrants = []
         
         # First quadrant (Image Display)
-        first_quadrant = tk.Frame(self.workspace_frame, bg=ui.SURFACE,
-                                  highlightthickness=1, highlightbackground=ui.BORDER)
+        first_quadrant = ui.ctk_card(self.workspace_frame, width=800, height=600)
         first_quadrant.grid(row=0, column=0, sticky="nsew", padx=5, pady=5)
         first_quadrant.grid_propagate(False)
-        first_quadrant.config(width=800, height=600)  # This sets the overall quadrant size
+        image_header = ui.ctk_card_header(first_quadrant, "PART IMAGE", icon='camera')
+
+        # A thin frame around the image area. The edge is drawn here rather
+        # than on image_frame, so a label placed at (x, y) on the image is
+        # still at (x, y) of the picture, as the Test console reads it.
+        image_well = tk.Frame(first_quadrant, bg=ui.SURFACE,
+                              highlightthickness=1, highlightbackground=ui.BORDER)
+        image_well.pack(expand=True, padx=ui.PAD_LARGE, pady=ui.PAD)
 
         # Image frame within first quadrant - MATCH test_console.py EXACTLY
-        self.image_frame = tk.Frame(first_quadrant, bg=ui.SURFACE)
-        self.image_frame.pack(expand=True, padx=2, pady=2)  # Removed fill='both' to keep it exactly 750x450
+        self.image_frame = tk.Frame(image_well, bg=ui.APP_BG)
+        self.image_frame.pack()  # Not fill='both', to keep it exactly 750x450
         self.image_frame.pack_propagate(False)  # Match test_console.py
         self.image_frame.config(width=750, height=450)  # Match test_console.py image dimensions
-        
-        # Create coordinate display label - positioned in first_quadrant, not image_frame
-        self.coord_label = tk.Label(first_quadrant, 
-                                  text="Coordinates: ", 
-                                  bg=ui.SURFACE,
+
+        # Shown until an image is loaded; the image is placed over it
+        ui.empty_state(self.image_frame, "▣", "No image loaded",
+                       "Upload an image, then drag the labels onto it",
+                       bg=ui.APP_BG).place(relx=0.5, rely=0.5, anchor='center')
+
+        # Where the label being dragged sits, read out at the right of the
+        # panel's title strip
+        self.coord_label = tk.Label(image_header,
+                                  text="Coordinates: ",
+                                  bg=ui.NAVY,
+                                  fg=ui.TEXT_ON_DARK,
                                   font=(ui.FONT_FAMILY, 10))
-        self.coord_label.place(relx=0.02, rely=0.95)
+        self.coord_label.pack(side=tk.RIGHT, padx=ui.PAD_LARGE)
         
         # Create second quadrant
-        self.second_quadrant = tk.Frame(self.workspace_frame,
-                                      relief="groove",
-                                      borderwidth=1,
-                                      bg=ui.SURFACE,
-                                      width=self.min_quadrant_size[0],
-                                      height=self.min_quadrant_size[1])
+        self.second_quadrant = ui.ctk_card(self.workspace_frame,
+                                           width=self.min_quadrant_size[0],
+                                           height=self.min_quadrant_size[1])
         self.second_quadrant.grid(row=0, column=1, sticky="nsew", padx=5, pady=5)
         self.second_quadrant.grid_propagate(False)
         
@@ -196,6 +213,7 @@ class WorkspaceApp:
     def create_bottom_sections(self, container):
         # Headers
         headers = ["SPECIFICATIONS", "LABEL DETAILS", "PARTS LIST"]
+        section_icons = ['ruler', 'list', 'box']
         # Shares of the row's width. Fixed, so a long line in one section
         # can't squeeze the others: the specifications have seven fields,
         # the other two three columns each.
@@ -203,22 +221,16 @@ class WorkspaceApp:
         sections = []
 
         for i, header in enumerate(headers):
-            section_frame = tk.Frame(container, relief="groove", borderwidth=1)
-            section_frame.grid(row=0, column=i, sticky="nsew", padx=1, pady=1)
+            section_frame = ui.ctk_card(container)
+            section_frame.grid(row=0, column=i, sticky="nsew", padx=3, pady=1)
             container.grid_columnconfigure(i, weight=shares[i], uniform='section')
-            
+
             # Header
-            header_label = tk.Label(section_frame,
-                                  text=header,
-                                  bg=ui.NAVY,
-                                  fg=ui.TEXT_ON_DARK,
-                                  pady=ui.PAD,
-                                  font=ui.FONT_SECTION)
-            header_label.pack(fill=tk.X)
-            
-            # Content frame
-            content_frame = tk.Frame(section_frame)
-            content_frame.pack(fill=tk.BOTH, expand=True)
+            ui.ctk_card_header(section_frame, header, icon=section_icons[i])
+
+            # Content frame, inset so the card's rounded corners show
+            content_frame = tk.Frame(section_frame, bg=ui.SURFACE)
+            content_frame.pack(fill=tk.BOTH, expand=True, padx=ui.PAD, pady=ui.PAD)
             
             if i == 0:
                 self.create_specifications_section(content_frame)
@@ -231,7 +243,7 @@ class WorkspaceApp:
 
     def create_specifications_section(self, frame):
         # Input fields frame
-        input_frame = tk.Frame(frame)
+        input_frame = tk.Frame(frame, bg=ui.SURFACE)
         input_frame.pack(fill=tk.X, padx=5, pady=5)
         
         # Create input fields
@@ -253,7 +265,9 @@ class WorkspaceApp:
 
         self.spec_entries = {}
         for label_text, row, col, span in entries:
-            label = tk.Label(input_frame, text=label_text, anchor='w')
+            label = tk.Label(input_frame, text=label_text.upper(), anchor='w',
+                             bg=ui.SURFACE, fg=ui.TEXT_MUTED,
+                             font=(ui.FONT_FAMILY, 9, 'bold'))
             label.grid(row=row*2, column=col, columnspan=span, sticky='w', padx=5)
 
             entry = ui.PaddedEntry(input_frame, width=1)
@@ -263,35 +277,20 @@ class WorkspaceApp:
             self.spec_entries[label_text] = entry
 
         # Buttons frame
-        button_frame = tk.Frame(frame)
+        button_frame = tk.Frame(frame, bg=ui.SURFACE)
         button_frame.pack(fill=tk.X, padx=5, pady=5)
-        
-        # Updated button styling
-        add_btn = tk.Button(
-            button_frame, 
-            text="ADD",
-            bg="#2ecc71",
-            fg="white",
-            width=10,
-            relief=tk.RAISED,
-            activebackground="#27ae60",
-            activeforeground="white",
-            highlightbackground="#2ecc71",
+
+        add_btn = ui.ctk_button(
+            button_frame, "ADD", icon='check', kind='success',
+            icon_size=16, width=110, height=32,
             command=lambda: self.on_add_button_click(self.spec_entries.values(), self.spec_tree)
         )
         add_btn.pack(side=tk.LEFT, padx=5)
         self.spec_add_btn = add_btn
 
-        remove_btn = tk.Button(
-            button_frame, 
-            text="REMOVE",
-            bg="#ff4d4d",
-            fg="white",
-            width=10,
-            relief=tk.RAISED,
-            activebackground="#ff3333",
-            activeforeground="white",
-            highlightbackground="#ff4d4d",
+        remove_btn = ui.ctk_button(
+            button_frame, "REMOVE", icon='alert', kind='danger',
+            icon_size=16, width=110, height=32,
             command=lambda: self.on_remove_button_click(self.spec_tree)
         )
         remove_btn.pack(side=tk.LEFT, padx=5)
@@ -356,11 +355,12 @@ class WorkspaceApp:
         # Add tooltip to show editing instructions
         tooltip_text = ("Double-click ON or OFF text to edit (placed labels only). "
                         "The Test console shows the OFF text until the sensor turns on.")
-        tooltip = tk.Label(frame, text=tooltip_text, bg='lightyellow',
-                           justify='left', anchor='w')
+        tooltip = tk.Label(frame, text="ⓘ  " + tooltip_text, bg=ui.ACCENT_SOFT,
+                           fg=ui.ACCENT, font=ui.FONT_SMALL,
+                           justify='left', anchor='w', padx=ui.PAD, pady=4)
         tooltip.pack(fill=tk.X, padx=5, pady=(0, 5))
         # Wrap to the section's width rather than run off both ends
-        tooltip.bind('<Configure>', lambda e: tooltip.configure(wraplength=max(100, e.width - 10)))
+        tooltip.bind('<Configure>', lambda e: tooltip.configure(wraplength=max(100, e.width - 20)))
         
         # Add scrollbar
         scrollbar = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.tree.yview)
@@ -372,8 +372,8 @@ class WorkspaceApp:
 
     def create_parts_list_section(self, frame):
         # Create Part List section
-        part_list_frame = ttk.LabelFrame(frame)
-        part_list_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=0)
+        part_list_frame = tk.Frame(frame, bg=ui.SURFACE)
+        part_list_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         
         # Create Treeview
         columns = ('part_number', 'model_name', 'created_date')
@@ -406,24 +406,15 @@ class WorkspaceApp:
     def create_second_quadrant_content(self):
         second_quadrant = self.quadrants[1]
         
+        ui.ctk_card_header(second_quadrant, "PART DETAILS", icon='clipboard')
+
         # Create main container with padding
         main_container = tk.Frame(second_quadrant, bg=ui.SURFACE)
-        main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
-        
+        main_container.pack(fill=tk.BOTH, expand=True, padx=10, pady=(ui.PAD_LARGE, 10))
+
         # Load combobox options from files
         plc_options = self.load_plc_options()
         barcode_options = self.load_barcode_options()
-        
-        # Create header label "PART DETAILS"
-        header_label = tk.Label(main_container, 
-                              text="PART DETAILS",
-                              font=ui.FONT_SECTION,
-                              bg=ui.NAVY,
-                              fg=ui.TEXT_ON_DARK,
-                              anchor='w',
-                              padx=10,
-                              pady=5)
-        header_label.pack(fill=tk.X, pady=(0, 5))
         
         # Create left frame for input fields
         left_frame = tk.Frame(main_container, bg=ui.SURFACE)
@@ -489,48 +480,26 @@ class WorkspaceApp:
         left_frame.grid_columnconfigure(0, weight=1)
         left_frame.grid_columnconfigure(1, weight=1)
         
-        # Create buttons with vibrant colors
+        # The palette's meanings: blue to start, green to keep, orange to
+        # undo, red to destroy
         buttons = [
-            ("NEW", "#3498db", "#2980b9", "white"),     # Bright Blue
-            ("EDIT", "#9b59b6", "#8e44ad", "white"),    # Vibrant Purple
-            ("SAVE", "#2ecc71", "#27ae60", "white"),    # Bright Green
-            ("CLEAR", "#95a5a6", "#7f8c8d", "white"),   # Light Gray
-            ("DELETE", "#e74c3c", "#c0392b", "white")   # Bright Red
+            ("NEW", 'document', 'primary', self.new_part),
+            ("EDIT", 'gear', 'primary', self.edit_record),
+            ("SAVE", 'check', 'success', self.save_specifications_to_db),
+            ("CLEAR", 'refresh', 'warning', self.clear_all_data),
+            ("DELETE", 'alert', 'danger', self.delete_record),
         ]
-        
+
         # Held by name so enable_components()/disable_components() can drive
         # them - which button is live is what tells the operator whether the
         # form is waiting for a new part, an edit, or a selection.
         self.action_buttons = {}
 
-        for text, bg_color, active_bg, fg_color in buttons:
-            btn = tk.Button(
-                button_frame,
-                text=text,
-                bg=bg_color,
-                fg=fg_color,
-                width=10,
-                height=2,
-                relief=tk.RAISED,
-                activebackground=active_bg,
-                activeforeground=fg_color,
-                highlightbackground=bg_color,
-                font=(ui.FONT_FAMILY, 10, 'bold')  # Make text bold
-            )
+        for text, icon, kind, command in buttons:
+            btn = ui.ctk_button(button_frame, text, icon=icon, kind=kind,
+                                icon_size=18, width=120, height=40,
+                                command=command)
             btn.pack(pady=5)
-
-            # Update the button commands
-            if text == "SAVE":
-                btn.config(command=self.save_specifications_to_db)
-            elif text == "CLEAR":
-                btn.config(command=self.clear_all_data)
-            elif text == "DELETE":
-                btn.config(command=self.delete_record)
-            elif text == "NEW":
-                btn.config(command=self.new_part)
-            elif text == "EDIT":
-                btn.config(command=self.edit_record)
-
             self.action_buttons[text] = btn
 
     def entry_value(self, key):
@@ -565,10 +534,15 @@ class WorkspaceApp:
         for i in range(16):
             key = f"L{i+1}"
             label = tk.Label(self.labels_frame,
-                           text=self.label_names[key],  
-                           width=4, 
-                           relief="raised",
-                           bg="lightgray")
+                           text=self.label_names[key],
+                           width=4,
+                           relief="flat",
+                           bg="lightgray",
+                           highlightthickness=1,
+                           highlightbackground=ui.BORDER,
+                           font=(ui.FONT_FAMILY, 10, 'bold'),
+                           pady=4,
+                           cursor="fleur")
             label.pack(side=tk.LEFT, padx=2)
             label.bind("<Button-1>", self.start_move)
             label.bind("<B1-Motion>", self.on_motion)  # Bind motion event
@@ -579,94 +553,16 @@ class WorkspaceApp:
             self.moveable_labels.append(label)
 
     def create_buttons(self):
-        # Modern button styles with gradients and hover effects - only for image operations
-        button_styles = [
-            {
-                'text': "RESET IMAGE LABELS",  # Clarified purpose
-                'main_color': ui.DANGER,
-                'hover_color': ui.DANGER_HOVER,
-                'width': 15,
-                'icon': "��",                 
-                'command': self.reset_labels   # Only resets the image labels
-            },
-            {
-                'text': "SAVE LABEL POSITIONS",  # Clarified purpose
-                'main_color': ui.SUCCESS,
-                'hover_color': ui.SUCCESS_HOVER,
-                'width': 15,
-                'icon': "💾",                 
-                'command': lambda: self.update_positions()  # Only saves label positions
-            },
-            {
-                'text': "UPLOAD NEW IMAGE",    # Clarified purpose
-                'main_color': ui.SKY,
-                'hover_color': ui.ACCENT_HOVER,
-                'width': 15,
-                'icon': "📁",                 
-                'command': self.upload_image   # Only handles image upload
-            }
-        ]
-
-        # Create a frame for image-related buttons with a label
-        image_buttons_frame = tk.Frame(self.buttons_frame)
-        image_buttons_frame.pack(side=tk.LEFT, padx=10)
-
-        
-        # Create buttons container
-        buttons_container = tk.Frame(image_buttons_frame)
-        buttons_container.pack()
-
-        for style in button_styles:
-            # Create button frame for gradient effect
-            btn_frame = tk.Frame(buttons_container, padx=2, pady=2)
-            btn_frame.pack(side=tk.LEFT, padx=5, pady=2)
-
-            # Create the actual button
-            btn = tk.Button(btn_frame,
-                          text=style['text'],
-                          width=18,
-                          bg=style['main_color'],
-                          fg=ui.readable_on(style['main_color']),
-                          font=(ui.FONT_FAMILY, 10, 'bold'),
-                          relief="flat",
-                          bd=0,
-                          padx=10,
-                          pady=5,
-                          cursor="hand2",
-                          command=style['command'])
-            btn.pack()
-
-            # Add tooltip
-            self.create_tooltip(btn, f"Click to {style['text'].lower()}")
-
-            # Bind hover effects
-            btn.bind('<Enter>', lambda e, b=btn, c=style['hover_color']: 
-                    self.on_button_hover(b, c))
-            btn.bind('<Leave>', lambda e, b=btn, c=style['main_color']: 
-                    self.on_button_hover(b, c))
-
-    def create_tooltip(self, widget, text):
-        """Create a tooltip for a given widget"""
-        def show_tooltip(event):
-            tooltip = tk.Toplevel()
-            tooltip.wm_overrideredirect(True)
-            tooltip.wm_geometry(f"+{event.x_root+10}+{event.y_root+10}")
-
-            label = tk.Label(tooltip, text=text, bg="lightyellow", 
-                            padx=5, pady=2, relief="solid", borderwidth=1)
-            label.pack()
-
-            def hide_tooltip():
-                tooltip.destroy()
-
-            widget.tooltip = tooltip
-            widget.bind('<Leave>', lambda e: hide_tooltip())
-
-        widget.bind('<Enter>', show_tooltip)
-
-    def on_button_hover(self, button, color):
-        """Handle button hover effect"""
-        button.configure(bg=color)
+        # Image operations only; the part's own buttons are beside its details
+        buttons = (
+            ("RESET IMAGE LABELS", 'refresh', 'danger', self.reset_labels),
+            ("SAVE LABEL POSITIONS", 'check', 'success', self.update_positions),
+            ("UPLOAD NEW IMAGE", 'camera', 'primary', self.upload_image),
+        )
+        for text, icon, kind, command in buttons:
+            ui.ctk_button(self.buttons_frame, text, icon=icon, kind=kind,
+                          icon_size=18, width=150, height=36,
+                          command=command).pack(side=tk.LEFT, padx=(ui.PAD, 0))
 
     def start_move(self, event):
         if not self.image_uploaded:
@@ -2375,14 +2271,28 @@ class WorkspaceApp:
         """Enable or disable one of the named action buttons, if it exists."""
         button = getattr(self, 'action_buttons', {}).get(name)
         if button:
-            button.config(state='normal' if enabled else 'disabled')
+            self._enable_button(button, enabled)
 
     def _set_spec_buttons_state(self, add_enabled, remove_enabled):
         """Enable or disable the specification grid's ADD and REMOVE."""
         if getattr(self, 'spec_add_btn', None):
-            self.spec_add_btn.config(state='normal' if add_enabled else 'disabled')
+            self._enable_button(self.spec_add_btn, add_enabled)
         if getattr(self, 'spec_remove_btn', None):
-            self.spec_remove_btn.config(state='normal' if remove_enabled else 'disabled')
+            self._enable_button(self.spec_remove_btn, remove_enabled)
+
+    @staticmethod
+    def _enable_button(button, enabled):
+        """Turn a rounded button on or off, greying its fill while off.
+
+        Disabled, a rounded button only fades its text, which on a full
+        green or red fill still looks pressable; the grey fill says it isn't.
+        """
+        if not hasattr(button, 'live_colors'):
+            button.live_colors = (button.cget('fg_color'), button.cget('hover_color'))
+        fill, hover = button.live_colors if enabled else (ui.DISABLED_BG, ui.DISABLED_BG)
+        button.configure(state='normal' if enabled else 'disabled',
+                         text_color_disabled=ui.DISABLED_TEXT,
+                         fg_color=fill, hover_color=hover)
 
     def enable_components(self, action):
         """Open the form up for an ADD or an EDIT."""
