@@ -4354,7 +4354,7 @@ def _open_stripe_teach(parent, check, part_number=None):
 
     def _save():
         pno = ent_pno.get().strip()
-        if not all(_gates().values()):
+        if saving["on"] or not all(_gates().values()):
             return
         if not reteach and pno in existing_parts and not messagebox.askyesno(
                 "Replace Stripe Check",
@@ -4369,17 +4369,50 @@ def _open_stripe_teach(parent, check, part_number=None):
                     "will fail on the line until it is re-taught.\n\nSave anyway?"
                     % (fw, fh, cam["width"], cam["height"]), parent=win):
                 return
-        try:
-            check.teach(pno, state["frames"], [
-                {"roi": g["roi"], "area": g["area"], "body": g["body"],
-                 "colour": g["colour"], "count": g["count"]} for g in groups])
-        except (ValueError, OSError) as e:
-            messagebox.showerror("Save Failed", str(e), parent=win)
-            return
-        result["saved"] = pno
-        _close()
+        # Teaching on 4K frames takes seconds: done on a thread, so the
+        # window keeps answering rather than Windows calling it not responding
+        frames = state["frames"]
+        recipe = [{"roi": g["roi"], "area": g["area"], "body": g["body"],
+                   "colour": g["colour"], "count": g["count"]} for g in groups]
+        outcome = {}
+
+        def _work():
+            try:
+                check.teach(pno, frames, recipe)
+                outcome["ok"] = True
+            except (ValueError, OSError) as e:
+                outcome["error"] = str(e)
+            except Exception as e:
+                outcome["error"] = "%s: %s" % (type(e).__name__, e)
+
+        def _wait():
+            if not outcome:
+                win.after(100, _wait)
+                return
+            saving["on"] = False
+            win.config(cursor="")
+            if "error" in outcome:
+                _set_btn_enabled(btn_cancel, True)
+                _refresh_all()
+                messagebox.showerror("Save Failed", outcome["error"], parent=win)
+                return
+            result["saved"] = pno
+            _close()
+
+        saving["on"] = True
+        _set_btn_enabled(btn_save, False)
+        _set_btn_enabled(btn_cancel, False)
+        win.config(cursor="watch")
+        banner.config(text="Saving — teaching %d group(s) from %d frame(s)…"
+                           % (len(groups), len(frames)), bg=ui.SUBTLE)
+        threading.Thread(target=_work, daemon=True).start()
+        win.after(100, _wait)
+
+    saving = {"on": False}
 
     def _close():
+        if saving["on"]:
+            return      # the teach still running would save after a cancel
         alive["v"] = False
         if stream["s"] is not None:
             try:
@@ -4391,7 +4424,11 @@ def _open_stripe_teach(parent, check, part_number=None):
             win.grab_release()
         except Exception:
             pass
-        win.destroy()
+        # Hidden now, destroyed once the button pressed has finished its
+        # click: the line PC crashed inside Tk destroying the window from
+        # within Save's own click
+        win.withdraw()
+        win.after_idle(win.destroy)
 
     btn_capture.configure(command=_capture)
     btn_import.configure(command=_import)
