@@ -51,6 +51,7 @@ class TeachSession:
     body_samples: list[np.ndarray] = field(default_factory=list)
     stripe_samples: list[np.ndarray] = field(default_factory=list)
     cable_widths: list[float] = field(default_factory=list)
+    angles: list[float] = field(default_factory=list)          # cable angle of each auto sample
     spacings: list[float] = field(default_factory=list)
     stripe_widths: list[float] = field(default_factory=list)
     background_l: list[float] = field(default_factory=list)
@@ -86,6 +87,7 @@ class TeachSession:
                 self.stripe_samples.append(st.pixels)
             self.stripe_widths.append(st.width_px)
         self.cable_widths.append(m.cable_width_px)
+        self.angles.append(m.angle_deg)
         if m.background_l is not None:
             self.background_l.append(m.background_l)
         if len(m.stripes) >= 2:

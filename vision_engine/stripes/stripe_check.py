@@ -202,6 +202,9 @@ MIN_CABLE_WIDTH = 0.03
 # the cable ROI round the stripes: this far beyond each end of the stripes
 # ROI (or twice the stripes ROI's length, if more), which is near straight.
 STRETCH_PX = 150
+# ...but never more than this, so a wide stripes ROI doesn't take in the
+# cable's ends, where it may be thicker or bend
+MAX_STRETCH_PX = 220
 
 # Bench the engine needs above and below the cable to see its edges
 # against, either side of the stripes ROI: this many pixels, or half the
@@ -220,6 +223,12 @@ CABLE_IN_STRIPES_ROI = (0.3, 1.2)
 # A stripes ROI is often drawn loose, two or more times the cable's
 # thickness, so the narrowest cable looked for is never more than this.
 NARROWEST_CABLE_PX = 8
+
+# How far from its taught angle the cable is looked for. The fixture holds
+# it at much the same angle on every part; looking at every angle, a line
+# from the thicker sleeve at a cable's end to the cable beyond can fit
+# better than the cable itself, and tilts the band off the stripes.
+ANGLE_TOL_DEG = 1.5
 
 # The thickest bright line along the cable taken out of the picture the
 # cable's outline is found in (see marker_engine.detection._without_highlights):
@@ -510,7 +519,7 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     iw, ih = recipe.image_size or (frame_w, frame_h)
     ax, ay, aw, ah = recipe.roi
     sx, sy, sw, sh = recipe.inspection_region
-    reach = max(STRETCH_PX, 2 * sw)
+    reach = max(STRETCH_PX, min(2 * sw, MAX_STRETCH_PX))
     x0, x1 = max(ax, sx - reach), min(ax + aw, sx + sw + reach)
     bench = max(BENCH_PX, sh // 2)
     y0 = max(0, min(ay, sy - bench))
@@ -522,6 +531,14 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     # Thinner than the narrowest cable looked for, so only a reflection
     # along the cable is taken out when finding its outline
     local.detection["highlight_max_px"] = int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX))
+    # Bounded by the stripes ROI, the cable can't be mistaken for an edge
+    # of the bench, so one edge seen is enough: a black cable over a dark
+    # slot in the bench shows only its edge against the light side there
+    local.detection["one_edge_enough"] = True
+    if local.detection.get("angle_centre_deg") is not None:
+        # The cable lies at much the same angle on every part (see
+        # ANGLE_TOL_DEG)
+        local.detection["max_angle_deg"] = ANGLE_TOL_DEG
     return local
 
 
@@ -646,6 +663,7 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
         raise ValueError("%d stripes found, but %d are expected. Check the ROIs and the "
                          "lighting; stripes that touch can't be told apart."
                          % (len(m.stripes), count))
+    _check_room(m, turned)
     # The nearest name, even one the shade is outside of: the operator
     # confirms it, and the check is taught the shade the part shows
     names = Counter(_stripe_name(st.lab, m.body_lab, presets) for st in m.stripes)
@@ -661,6 +679,24 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
         "span": float(m.stripes[-1].end - m.stripes[0].start),
     }
     return found, _outlines(m, recipe, frame.shape[0])
+
+
+def _check_room(m, turned: Recipe) -> None:
+    """Raise ValueError if the stripes ROI leaves less plain cable either
+    side of the stripes than the widest stripe is wide.
+
+    The stripes are told from the cable by the plain cable beside them: a
+    ROI drawn snug round them reads on the picture taught from, but on the
+    line the noise between frames hides the end stripes, and a good part is
+    judged NG.
+    """
+    sx, _, sw, _ = turned.inspection_region
+    xs = np.concatenate([np.asarray(st.polygon)[:, 0] for st in m.stripes])
+    room = min(xs.min() - sx, sx + sw - xs.max())
+    need = max(st.width_px for st in m.stripes)
+    if room < need:
+        raise ValueError("The stripes ROI is too tight round the stripes. Draw it with "
+                         "at least %d px of plain cable either side of them." % int(np.ceil(need)))
 
 
 def teach(part_number: str, frames, groups: List[dict]) -> dict:
@@ -706,6 +742,7 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
         turned.roi, turned.inspection_region = recipe.roi, recipe.inspection_region
         turned.image_size = recipe.image_size
         turned.detection = dict(recipe.detection)
+        turned.detection["angle_centre_deg"] = float(np.median(session.angles))
         recipes.append(turned.to_dict())
     model = {
         "part_number": part_number,

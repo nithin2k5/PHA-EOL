@@ -292,8 +292,11 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         return _best_pair(prof, w_lo, w_hi, _row_variation(rimg), _signed_l_profile(rimg)), prof
 
     max_a = cfg["max_angle_deg"]
+    # Searched round the taught angle when there is one (angle_centre_deg);
+    # the search turns the ROI the other way to the cable's angle
+    centre = -float(cfg["angle_centre_deg"] or 0.0)
     best = None
-    for a in np.arange(-max_a, max_a + 1e-6, 1.5):
+    for a in np.arange(centre - max_a, centre + max_a + 1e-6, 1.5):
         bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
         if bp and (best is None or bp[0] > best[0]):
             best = (bp[0], a)
@@ -303,7 +306,7 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         wmin = cfg["min_cable_width_frac"] * rh
         wmax = cfg["max_cable_width_frac"] * rh
         width_fallback = True
-        for a in np.arange(-max_a, max_a + 1e-6, 1.5):
+        for a in np.arange(centre - max_a, centre + max_a + 1e-6, 1.5):
             bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
             if bp and (best is None or bp[0] > best[0]):
                 best = (bp[0], a)
@@ -315,6 +318,8 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     # refine at low resolution, then confirm the final +-0.25 deg at full
     # resolution so the chosen angle and the final edge pair use the same data
     for a in np.arange(best[1] - 1.0, best[1] + 1.0 + 1e-6, 0.25):
+        if abs(a - centre) > max_a + 1e-6:
+            continue
         bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
         if bp and bp[0] > best[0]:
             best = (bp[0], a)
@@ -370,8 +375,13 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
             ok.append(sp[lo:hi].max() >= 0.4 * prof[e])
         return ok
 
+    # With one_edge_enough, a slice showing either edge agrees: a dark cable
+    # crossing a dark slot in the bench shows only the edge against the
+    # light side there
+    edges_agree = any if cfg["one_edge_enough"] else all
+
     def slice_ok(c0, c1):
-        return all(slice_edges(c0, c1))
+        return edges_agree(slice_edges(c0, c1))
 
     def slice_hidden(c0, c1):
         # one missing edge usually means poor contrast against the background

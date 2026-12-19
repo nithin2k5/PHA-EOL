@@ -33,11 +33,13 @@ DEFAULT_CYCLE = {
 # Detection defaults (overridden per recipe under "detection").
 DEFAULT_DETECTION = {
     "max_angle_deg": 12.0,         # search range for cable rotation
+    "angle_centre_deg": None,      # taught cable angle the search is centred on; None = level
     "min_cable_width_frac": 0.15,  # cable width as fraction of ROI height, lower bound
     "max_cable_width_frac": 0.95,
     "width_tolerance": 0.20,       # allowed deviation from taught cable width (fraction)
     "edge_snr_min": 3.0,           # edge peak strength / median gradient required for presence
     "edge_consistency_min": 0.6,   # fraction of slices that must agree on cable edges
+    "one_edge_enough": False,      # a slice showing either cable edge agrees (dark cable on dark bench)
     "occlusion_max": 0.34,         # fraction of slices with missing edges tolerated
     "band_inset": 0.18,            # fraction of cable width ignored at each edge (shading)
     "stripe_delta_e_min": 12.0,    # minimum colour difference of stripe vs body (CIEDE2000)
