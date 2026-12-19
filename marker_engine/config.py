@@ -39,6 +39,13 @@ DEFAULT_DETECTION = {
     "width_tolerance": 0.20,       # allowed deviation from taught cable width (fraction)
     "edge_snr_min": 3.0,           # edge peak strength / median gradient required for presence
     "edge_consistency_min": 0.6,   # fraction of slices that must agree on cable edges
+    "stripe_by_colour": False,     # stripes told from the body by colour only, not brightness
+                                   # (coloured stripes on a black/grey/white cable with reflections)
+    "cable_path": None,            # [[x, centre y, angle, thickness], ...] along the cable ROI, taught
+                                   # (kept for the stripe check; the engine itself doesn't use it)
+    "cable_band": None,            # [centre y at the ROI's middle column, thickness] in ROI pixels:
+                                   # the cable taken to be there, at angle_centre_deg, without
+                                   # looking for its edges (a black cable on a black background)
     "one_edge_enough": False,      # a slice showing either cable edge agrees (dark cable on dark bench)
     "occlusion_max": 0.34,         # fraction of slices with missing edges tolerated
     "band_inset": 0.18,            # fraction of cable width ignored at each edge (shading)

@@ -137,7 +137,12 @@ class ColourReference:
         lab = np.asarray(lab, dtype=np.float32)
         c = float(chroma(lab))
         if self.achromatic:
-            d_l = abs(float(lab[0]) - float(self.lab[0])) / self.tol_l
+            dl = float(lab[0]) - float(self.lab[0])
+            # Nothing is darker than black or lighter than white: a black
+            # cable in shadow, or a white one in brighter light, is no less so
+            if (self.name == "black" and dl < 0) or (self.name == "white" and dl > 0):
+                dl = 0.0
+            d_l = abs(dl) / self.tol_l
             d_c = c / self.max_chroma
             return max(d_l, d_c)
         d = float(delta_e_2000(lab, self.lab)) / self.tol

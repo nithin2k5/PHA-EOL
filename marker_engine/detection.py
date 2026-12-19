@@ -281,55 +281,62 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         wmax = min(wmax, expected_width * (1 + tol))
         wmin, wmax = min(wmin, wmax), max(wmin, wmax)
 
-    # -- rotation search (half resolution) ------------------------------------
-    # coarse search on roughly 400 x 60 px, but keep the cable at least ~6 px wide
-    ds = int(max(1, min(np.ceil(max(rw / 400.0, rh / 60.0)), round(wmin / 6.0))))
-    lab_s = cv2.resize(edge_lab, (rw // ds, rh // ds), interpolation=cv2.INTER_AREA) if ds > 1 else edge_lab
-
-    def pair_score(img, angle, w_lo, w_hi):
-        rimg = _rotate(img, angle)
-        prof = _gradient_across(rimg).mean(axis=1)
-        return _best_pair(prof, w_lo, w_hi, _row_variation(rimg), _signed_l_profile(rimg)), prof
-
-    max_a = cfg["max_angle_deg"]
-    # Searched round the taught angle when there is one (angle_centre_deg);
-    # the search turns the ROI the other way to the cable's angle
-    centre = -float(cfg["angle_centre_deg"] or 0.0)
-    best = None
-    for a in np.arange(centre - max_a, centre + max_a + 1e-6, 1.5):
-        bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
-        if bp and (best is None or bp[0] > best[0]):
-            best = (bp[0], a)
+    # A cable band given (cable_band) is used as it is: the cable is
+    # where its stripes are, at the taught angle (see the setting)
+    band = cfg["cable_band"]
     width_fallback = False
-    if best is None and expected_width:
-        # The cable may be the wrong gauge: retry without the taught width.
-        wmin = cfg["min_cable_width_frac"] * rh
-        wmax = cfg["max_cable_width_frac"] * rh
-        width_fallback = True
+    if band is not None:
+        angle = -float(cfg["angle_centre_deg"] or 0.0)
+    else:
+        # -- rotation search (half resolution) ------------------------------------
+        # coarse search on roughly 400 x 60 px, but keep the cable at least ~6 px wide
+        ds = int(max(1, min(np.ceil(max(rw / 400.0, rh / 60.0)), round(wmin / 6.0))))
+        lab_s = cv2.resize(edge_lab, (rw // ds, rh // ds), interpolation=cv2.INTER_AREA) if ds > 1 else edge_lab
+
+        def pair_score(img, angle, w_lo, w_hi):
+            rimg = _rotate(img, angle)
+            prof = _gradient_across(rimg).mean(axis=1)
+            return _best_pair(prof, w_lo, w_hi, _row_variation(rimg), _signed_l_profile(rimg)), prof
+
+        max_a = cfg["max_angle_deg"]
+        # Searched round the taught angle when there is one (angle_centre_deg);
+        # the search turns the ROI the other way to the cable's angle
+        centre = -float(cfg["angle_centre_deg"] or 0.0)
+        best = None
         for a in np.arange(centre - max_a, centre + max_a + 1e-6, 1.5):
             bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
             if bp and (best is None or bp[0] > best[0]):
                 best = (bp[0], a)
-    if best is None:
-        m.presence = ABSENT
-        m.notes.append("no pair of parallel cable edges found")
-        m.elapsed_ms = (time.perf_counter() - t0) * 1000
-        return m
-    # refine at low resolution, then confirm the final +-0.25 deg at full
-    # resolution so the chosen angle and the final edge pair use the same data
-    for a in np.arange(best[1] - 1.0, best[1] + 1.0 + 1e-6, 0.25):
-        if abs(a - centre) > max_a + 1e-6:
-            continue
-        bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
-        if bp and bp[0] > best[0]:
-            best = (bp[0], a)
-    coarse = best[1]
-    best = None
-    for a in (coarse - 0.25, coarse, coarse + 0.25) if ds > 1 else (coarse,):
-        bp, _ = pair_score(edge_lab, a, wmin, wmax)
-        if bp and (best is None or bp[0] > best[0]):
-            best = (bp[0], a)
-    angle = best[1] if best else coarse
+        width_fallback = False
+        if best is None and expected_width:
+            # The cable may be the wrong gauge: retry without the taught width.
+            wmin = cfg["min_cable_width_frac"] * rh
+            wmax = cfg["max_cable_width_frac"] * rh
+            width_fallback = True
+            for a in np.arange(centre - max_a, centre + max_a + 1e-6, 1.5):
+                bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
+                if bp and (best is None or bp[0] > best[0]):
+                    best = (bp[0], a)
+        if best is None:
+            m.presence = ABSENT
+            m.notes.append("no pair of parallel cable edges found")
+            m.elapsed_ms = (time.perf_counter() - t0) * 1000
+            return m
+        # refine at low resolution, then confirm the final +-0.25 deg at full
+        # resolution so the chosen angle and the final edge pair use the same data
+        for a in np.arange(best[1] - 1.0, best[1] + 1.0 + 1e-6, 0.25):
+            if abs(a - centre) > max_a + 1e-6:
+                continue
+            bp, _ = pair_score(lab_s, a, wmin / ds, wmax / ds)
+            if bp and bp[0] > best[0]:
+                best = (bp[0], a)
+        coarse = best[1]
+        best = None
+        for a in (coarse - 0.25, coarse, coarse + 0.25) if ds > 1 else (coarse,):
+            bp, _ = pair_score(edge_lab, a, wmin, wmax)
+            if bp and (best is None or bp[0] > best[0]):
+                best = (bp[0], a)
+        angle = best[1] if best else coarse
 
     # -- straightened ROI --------------------------------------------------------
     rot_m = rotation_matrix((rw / 2.0, rh / 2.0), angle)
@@ -339,14 +346,21 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     s_bgr = _rotate(roi_bgr, angle)
     grad = _gradient_across(s_edge)
     prof = grad.mean(axis=1)
-    bp = _best_pair(prof, wmin, wmax, _row_variation(s_edge), _signed_l_profile(s_edge))
+    if band is not None:
+        # The band's centre, given at the ROI's middle column, straightened
+        yc = float(transform_points(np.array([[rw / 2.0, float(band[0])]]), rot_m)[0, 1])
+        ia = int(np.clip(round(yc - band[1] / 2.0), 1, rh - 2))
+        ib = int(np.clip(round(yc + band[1] / 2.0), ia + 1, rh - 1))
+        bp = (0.0, ia, ib)
+    else:
+        bp = _best_pair(prof, wmin, wmax, _row_variation(s_edge), _signed_l_profile(s_edge))
     if bp is None:
         m.presence = UNCERTAIN
         m.issues.append("cable edges found at low resolution only - presence uncertain")
         m.elapsed_ms = (time.perf_counter() - t0) * 1000
         return m
     _, ia, ib = bp
-    top, bot = _subpixel(prof, ia), _subpixel(prof, ib)
+    top, bot = (float(ia), float(ib)) if band is not None else (_subpixel(prof, ia), _subpixel(prof, ib))
     width = bot - top
     m.angle_deg = float(-angle)  # cable angle in the image (counter-clockwise positive)
     m.edge_top, m.edge_bottom, m.cable_width_px = float(top), float(bot), float(width)
@@ -410,8 +424,12 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     if steps:
         m.edge_width_px = float(np.median([d / max(p, 1e-3) for d, p in steps]))
 
+    if band is not None:
+        # Its edges don't show, which is why the band was given
+        consistency, m.edge_consistency, m.occluded_frac = 1.0, 1.0, 0.0
     # -- presence decision ---------------------------------------------------
-    strong = (m.edge_strength >= cfg["min_edge_strength"] and m.edge_snr >= cfg["edge_snr_min"])
+    strong = band is not None or (m.edge_strength >= cfg["min_edge_strength"]
+                                  and m.edge_snr >= cfg["edge_snr_min"])
     consistent = consistency >= cfg["edge_consistency_min"]
     if strong and consistent:
         m.presence = PRESENT
@@ -440,7 +458,7 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         k = lo + int(np.argmax(lprof[lo:hi]))
         local.append((k, _subpixel(lprof, k)))
     lw = local[1][1] - local[0][1]
-    if abs(lw - width) <= 0.25 * width and lprof[local[0][0]] > 0.5 * prof[ia] \
+    if band is None and abs(lw - width) <= 0.25 * width and lprof[local[0][0]] > 0.5 * prof[ia] \
             and lprof[local[1][0]] > 0.5 * prof[ib]:
         (ia, top), (ib, bot) = local
         prof = lprof
@@ -477,7 +495,7 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         if m.stripe_edge_width_px > cfg["max_edge_width_px"]:
             m.issues.append(f"image blurred (stripe edge width {m.stripe_edge_width_px:.1f}px)"
                             " - check focus/motion")
-    elif m.edge_width_px > cfg["max_edge_width_px"] * 1.5:
+    elif band is None and m.edge_width_px > cfg["max_edge_width_px"] * 1.5:
         m.issues.append(f"image blurred (cable edge width {m.edge_width_px:.1f}px) - check focus/motion")
     m.elapsed_ms = (time.perf_counter() - t0) * 1000
     return m
@@ -521,7 +539,18 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
     # print stay a minority of its pixels.
     win = int(max(cfg["ref_window_widths"] * width, 80))
     ref = _local_reference(band_lab, valid, win)
-    diff = delta_e_2000(band_lab, ref).astype(np.float32)
+    if cfg["stripe_by_colour"]:
+        # Coloured stripes on a black, grey or white cable are told from it
+        # by colour alone: the reflections along a glossy cable change its
+        # brightness a great deal but leave it colourless, and counted in,
+        # they raise the noise threshold above the stripes. The plain
+        # distance in the colour plane, as CIEDE2000 shrinks differences
+        # between strong colours, and the body's colour near the stripes
+        # takes on a little of theirs
+        diff = np.hypot(band_lab[..., 1] - ref[..., 1],
+                        band_lab[..., 2] - ref[..., 2]).astype(np.float32)
+    else:
+        diff = delta_e_2000(band_lab, ref).astype(np.float32)
     # noise statistics near the inspection region only
     n0, n1 = max(0, x0 - win // 2), min(bw, x1 + win // 2)
     dv = diff[:, n0:n1][valid[:, n0:n1]]
@@ -581,6 +610,11 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
     for (_, a_end), (b_start, _) in zip(strong_runs, strong_runs[1:]):
         if b_start - a_end == 1:
             shapes[:, a_end] = False
+        elif cfg["stripe_by_colour"]:
+            # Told by colour, a little of the stripes' colour spills into
+            # the gaps between them and joins them up, while print in black,
+            # grey or white doesn't show at all
+            shapes[:, a_end:b_start] = False
 
     # crossing-object test needs background just outside the cable
     out_gap = 3
@@ -633,6 +667,11 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
     # -- stripe measurement ---------------------------------------------------
     for i, (s, e, c, sat) in enumerate(accepted):
         px_mask = closed[:, s:e] & sub[:, s:e]
+        if cfg["stripe_by_colour"] and px_mask.any():
+            # The colour from the stripe's core: told by colour, its blurred
+            # edges, part stripe and part cable, pass the threshold too
+            d = diff[:, x0 + s:x0 + e]
+            px_mask &= d >= 0.5 * float(np.percentile(d[px_mask], 95))
         pix = band_lab[:, x0 + s:x0 + e][px_mask]
         if sat or len(pix) < 3:
             pix = band_lab[:, x0 + s:x0 + e].reshape(-1, 3)

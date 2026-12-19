@@ -32,6 +32,15 @@ Methodology:
     its bends, which a straight fit end to end can't follow. The stripes
     ROI also bounds how thick the cable is taken to be, so the bright line
     a glossy cable reflects along its length isn't taken for the cable.
+  - Stripes found anywhere along the cable ROI are judged as well as where
+    they were taught. At teach the cable is traced along its whole cable
+    ROI (see _cable_path), so the cable's angle and thickness where the
+    stripes are found are known. Where the cable's edges don't show, as
+    with a black cable on a black background, the stripes, which go right
+    round the cable, show where it is (see _band_from_stripes).
+  - Coloured stripes on a black, grey or white cable are told from it by
+    colour alone (the engine's stripe_by_colour): the reflections along a
+    glossy cable change its brightness a great deal but leave it colourless.
   - Result: OK if every group passes. A group whose colours, count or cable
     are wrong is NG; one the engine cannot judge reliably (blur, glare,
     something over the cable, light unlike the teach) is an ERROR.
@@ -223,6 +232,12 @@ CABLE_IN_STRIPES_ROI = (0.3, 1.2)
 # A stripes ROI is often drawn loose, two or more times the cable's
 # thickness, so the narrowest cable looked for is never more than this.
 NARROWEST_CABLE_PX = 8
+
+# At teach, the cable is measured every this many pixels along its cable ROI
+# (see _cable_path)
+PATH_STEP_PX = 60
+# ...keeping readings this close to the taught thickness, as a share of it
+PATH_WIDTH_TOL = 0.25
 
 # How far from its taught angle the cable is looked for. The fixture holds
 # it at much the same angle on every part; looking at every angle, a line
@@ -535,11 +550,76 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     # of the bench, so one edge seen is enough: a black cable over a dark
     # slot in the bench shows only its edge against the light side there
     local.detection["one_edge_enough"] = True
+    # Coloured stripes on a colourless cable are found by colour alone (see
+    # the engine's stripe_by_colour)
+    local.detection["stripe_by_colour"] = (recipe.body_colour in _COLOURLESS
+                                           and recipe.stripe_colour not in _COLOURLESS)
+    path = local.detection.get("cable_path")
+    if path:
+        # The cable's angle and thickness where the stripes are, as taught
+        # (see _cable_path)
+        xs, _, angles, widths = (np.array(v, float) for v in zip(*path))
+        xc = sx + sw / 2.0
+        local.detection["angle_centre_deg"] = float(np.interp(xc, xs, angles))
+        local.cable_width_px = float(np.interp(xc, xs, widths))
     if local.detection.get("angle_centre_deg") is not None:
         # The cable lies at much the same angle on every part (see
         # ANGLE_TOL_DEG)
         local.detection["max_angle_deg"] = ANGLE_TOL_DEG
     return local
+
+
+def _cable_path(frame: np.ndarray, recipe: Recipe, width: float) -> list:
+    """[x, centre y, angle, thickness] of the cable every PATH_STEP_PX along
+    its cable ROI, where it can be measured, in a good part's turned frame.
+
+    A cable needn't run straight or keep one thickness: past a sleeve it
+    may run level and thinner. Stripes found anywhere along it are judged
+    with the angle and thickness taught where they are (see _local).
+    Places where the cable can't be measured, such as a black cable on a
+    black background, are left out and take those of the nearest measured,
+    and so are readings more than PATH_WIDTH_TOL off the taught thickness
+    `width`: a sleeve over the cable, or edges taken from the bench.
+    """
+    ax, ay, aw, ah = (int(v) for v in recipe.roi)
+    sx, sy, sw, sh = (int(v) for v in recipe.inspection_region)
+    ih = frame.shape[0]
+    bench = max(BENCH_PX, sh // 2)
+    y0, y1 = max(0, min(ay, sy - bench)), min(ih, max(ay + ah, sy + sh + bench))
+    low, high = CABLE_IN_STRIPES_ROI
+    path = []
+    for x in range(ax + PATH_STEP_PX // 2, ax + aw, PATH_STEP_PX):
+        x0, x1 = max(ax, x - PATH_STEP_PX), min(ax + aw, x + PATH_STEP_PX)
+        if x1 - x0 < PATH_STEP_PX:
+            continue
+        r = recipe.copy()
+        r.roi = (x0, y0, x1 - x0, y1 - y0)
+        r.inspection_region = (x - 10, y0, 20, y1 - y0)
+        r.cable_width_px = None
+        r.detection.update(
+            min_cable_width_frac=min(low * sh, NARROWEST_CABLE_PX) / (y1 - y0),
+            max_cable_width_frac=min(0.95, high * sh / (y1 - y0)),
+            highlight_max_px=int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX)),
+            one_edge_enough=True, angle_centre_deg=None, max_angle_deg=12.0, cable_band=None)
+        try:
+            m = detect(frame, r)
+        except SetupError:
+            continue
+        if m.presence != PRESENT or m.cable_polygon is None:
+            continue
+        pts = np.asarray(m.cable_polygon, float)
+        top = pts[0, 1] + (pts[1, 1] - pts[0, 1]) * (x - pts[0, 0]) / (pts[1, 0] - pts[0, 0])
+        bot = pts[3, 1] + (pts[2, 1] - pts[3, 1]) * (x - pts[3, 0]) / (pts[2, 0] - pts[3, 0])
+        if abs((bot - top) - width) > PATH_WIDTH_TOL * width:
+            continue
+        path.append([int(x), round(float(top + bot) / 2, 1), round(float(m.angle_deg), 2),
+                     round(float(bot - top), 1)])
+    # Each angle the median of it and its neighbours', as one reading can be
+    # half a degree or more out
+    angles = [p[2] for p in path]
+    for i, p in enumerate(path):
+        p[2] = float(np.median(angles[max(0, i - 1):i + 2]))
+    return path
 
 
 def _turn_back(points: np.ndarray, recipe: Recipe, frame_h: int) -> np.ndarray:
@@ -743,6 +823,10 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
         turned.image_size = recipe.image_size
         turned.detection = dict(recipe.detection)
         turned.detection["angle_centre_deg"] = float(np.median(session.angles))
+        # The cable along its whole ROI, for stripes found anywhere on it
+        path_frame, path_recipe = _orient(frames[0], recipe)
+        turned.detection["cable_path"] = _cable_path(path_frame, path_recipe,
+                                                     float(np.median(session.cable_widths)))
         recipes.append(turned.to_dict())
     model = {
         "part_number": part_number,
@@ -756,8 +840,71 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
 
 # ── Inspection ──────────────────────────────────────────────────────────────
 
+# Colour names with no hue
+_COLOURLESS = ("black", "grey", "white")
+
 # The colour search for a one-group part's stripes is done at 1/this size
 _LOCATE_SCALE = 4
+
+
+def _stripe_coloured(bgr: np.ndarray, recipe: Recipe, ref: ColourReference) -> np.ndarray:
+    """Which pixels of `bgr` are near the taught stripe colour `ref`."""
+    lab = bgr_to_lab(bgr)
+    c = chroma(lab)
+    near = (delta_e_2000(lab, ref.lab) < 1.5 * ref.tol) & (c >= 0.6 * ACHROMATIC_CHROMA)
+    band = _ANY_SHADE.get(recipe.stripe_colour)
+    if band is not None:
+        # Any shade of the colour passes (see _AnyShade), so any is looked for
+        dh = np.abs(hue_deg(lab) - band["hue"])
+        near |= ((np.minimum(dh, 360.0 - dh) <= band["hue_tol"])
+                 & (c >= band["min_chroma"]) & (lab[..., 0] >= band["min_l"]))
+    return near
+
+
+def _band_from_stripes(frame: np.ndarray, place: Recipe, presets: PresetStore):
+    """[centre y, thickness] of the cable in `place`'s ROI, taken from its
+    stripes, or None.
+
+    Where a black cable lies on a black background its edges don't show,
+    but its coloured stripes do, and they go right round it: the rows they
+    cover are the cable. Its thickness is the taught one, the stripes'
+    centre where they are, carried along the taught angle to the middle of
+    the ROI, where the engine takes it (see its cable_band).
+    """
+    ref = place.stripe_reference(presets)
+    angle = place.detection.get("angle_centre_deg")
+    if ref is None or ref.achromatic or angle is None or not place.cable_width_px:
+        return None
+    sx, sy, sw, sh = (int(v) for v in place.inspection_region)
+    y0 = max(0, sy - sh // 2)
+    near = _stripe_coloured(frame[y0:sy + sh + sh // 2, sx:sx + sw], place, ref)
+    rows = near.sum(axis=1)
+    if rows.max() < 3:
+        return None
+    covered = np.flatnonzero(rows >= 0.3 * rows.max())
+    extent = covered[-1] - covered[0] + 1
+    if not 0.5 * place.cable_width_px <= extent <= 1.6 * place.cable_width_px:
+        return None
+    cy = y0 + (covered[0] + covered[-1]) / 2.0
+    rx, ry, rw, _ = place.roi
+    # The cable rises to the right at a positive angle (y runs down)
+    cy -= np.tan(np.radians(angle)) * ((rx + rw / 2.0) - (sx + sw / 2.0))
+    return [float(cy - ry), float(place.cable_width_px)]
+
+
+def _agrees(m, place: Recipe, band) -> bool:
+    """True if the cable the engine found in `place` runs where `band`,
+    taken from its stripes, says, at much the same thickness."""
+    if m.cable_polygon is None:
+        return False
+    rx, ry, rw, _ = place.roi
+    xm = rx + rw / 2.0
+    pts = np.asarray(m.cable_polygon, float)
+    top = pts[0, 1] + (pts[1, 1] - pts[0, 1]) * (xm - pts[0, 0]) / (pts[1, 0] - pts[0, 0])
+    bot = pts[3, 1] + (pts[2, 1] - pts[3, 1]) * (xm - pts[3, 0]) / (pts[2, 0] - pts[3, 0])
+    centre, thickness = band
+    return (abs((top + bot) / 2.0 - ry - centre) <= 0.3 * thickness
+            and abs((bot - top) - thickness) <= PATH_WIDTH_TOL * thickness)
 
 
 def _located(frame: np.ndarray, recipe: Recipe, presets: PresetStore) -> Optional[Recipe]:
@@ -784,27 +931,28 @@ def _located(frame: np.ndarray, recipe: Recipe, presets: PresetStore) -> Optiona
     k = _LOCATE_SCALE
     small = cv2.resize(crop, (max(1, crop.shape[1] // k), max(1, crop.shape[0] // k)),
                        interpolation=cv2.INTER_AREA)
-    lab = bgr_to_lab(small)
-    c = chroma(lab)
-    near = (delta_e_2000(lab, ref.lab) < 1.5 * ref.tol) & (c >= 0.6 * ACHROMATIC_CHROMA)
-    band = _ANY_SHADE.get(recipe.stripe_colour)
-    if band is not None:
-        # Any shade of the colour passes (see _AnyShade), so any is looked for
-        dh = np.abs(hue_deg(lab) - band["hue"])
-        near |= ((np.minimum(dh, 360.0 - dh) <= band["hue_tol"])
-                 & (c >= band["min_chroma"]) & (lab[..., 0] >= band["min_l"]))
-    cols = near.sum(axis=0).astype(np.float32)
+    near = _stripe_coloured(small, recipe, ref)
+    # Scored over windows as wide as the stripes ROI and as high as the
+    # cable: a group of stripes fills one, a patch of a like colour on the
+    # bench beside them doesn't, nor pulls the stripes ROI off them
     span = max(2, sw // k)
-    score = np.convolve(cols, np.ones(span, np.float32), mode="same")
-    best = int(np.argmax(score))
+    tall = max(2, int(round((recipe.cable_width_px or sh) / k)))
+    score = cv2.boxFilter(near.astype(np.float32), -1, (span, tall), normalize=False,
+                          borderType=cv2.BORDER_CONSTANT)
+    by, bx = np.unravel_index(int(np.argmax(score)), score.shape)
     # A group of stripes stands well out from what little of the colour is
     # scattered along the rest of the cable ROI
-    if score[best] < max(4.0, 3.0 * float(np.median(score)) + 1.0):
+    if score[by, bx] < max(4.0, 3.0 * float(np.median(score.max(axis=0))) + 1.0):
         return None
-    lo = max(0, best - span // 2)
-    ys, xs = np.nonzero(near[:, lo:lo + span])
-    cx = ax + k * (lo + (xs.min() + xs.max() + 1) / 2.0)
-    cy = ay + k * (float(np.median(ys)) + 0.5)
+    first = max(0, by - tall // 2)
+    on = near[first:first + tall]
+    cols = on.sum(axis=0).astype(np.float32)
+    # Centred on the columns round the best where the colour is strong
+    lo, hi = max(0, bx - span), min(len(cols), bx + span + 1)
+    strong = lo + np.flatnonzero(cols[lo:hi] >= 0.3 * cols[lo:hi].max())
+    ys, _ = np.nonzero(on[:, strong.min():strong.max() + 1])
+    cx = ax + k * (strong.min() + strong.max() + 1) / 2.0
+    cy = ay + k * (first + float(np.median(ys)) + 0.5)
     # On a multiple of 4 px, so a still cable is judged in the same place on
     # every frame, as the inspection cycle's steadiness check expects
     nx = int(np.clip(4 * round((cx - sw / 2.0) / 4), ax, ax + aw - sw))
@@ -867,6 +1015,9 @@ def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool =
     With `roam`, the group's stripes are looked for along its whole cable
     ROI (see _places): the first place they pass is taken, and if they pass
     nowhere, the verdict of the first place tried. `held` is as in _places.
+    There, if the engine finds no cable, or one away from where the
+    stripes' colour shows it is, the cable is taken from the stripes (see
+    _band_from_stripes, and the engine's cable_band).
     """
     turned_frame, turned = _orient(frame, recipe)
     first = None
@@ -874,6 +1025,13 @@ def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool =
         if cut:
             place = _local(place, turned_frame.shape[1], turned_frame.shape[0])
         m = detect(turned_frame, place)
+        band = _band_from_stripes(turned_frame, place, presets) if roam else None
+        if band is not None and (m.presence != PRESENT or not _agrees(m, place, band)):
+            # A black cable on a black background, its edges not found, or
+            # edges found on the bench: the cable is where its stripes are
+            place = place.copy()
+            place.detection["cable_band"] = band
+            m = detect(turned_frame, place)
         shades = _stripe_shades(place, presets)
         if shades is not None:
             place = place.copy()
