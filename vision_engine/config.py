@@ -17,6 +17,23 @@ _CAM_CFG_PATH = os.path.join(ROOT_DIR, "camera_cfg.ini")
 
 DEFAULT_MATCH_THRESHOLD = 0.75
 
+# The largest frame the application works with. Camera 1's 4K frames were
+# too heavy for the line PC's two-core i3: decoding them took a third of
+# the PC, and judging stripes took about 2.5 s a frame, so the stripe check
+# could not get its five frames in time. At 1920x1080 a thin wire is still
+# about 12 px thick.
+MAX_WIDTH, MAX_HEIGHT = 1920, 1080
+
+
+def fit_size(width: int, height: int) -> Tuple[int, int]:
+    """`width` x `height` shrunk, keeping its shape, to fit within
+    MAX_WIDTH x MAX_HEIGHT; as it is when it fits. A size of 0 (the camera's
+    own) is left as it is."""
+    if width <= 0 or height <= 0:
+        return width, height
+    scale = min(1.0, MAX_WIDTH / width, MAX_HEIGHT / height)
+    return max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+
 
 def _default_config() -> dict:
     return {
@@ -47,16 +64,15 @@ def save_vision_config(cfg: dict):
 def load_camera_config(source: str) -> Tuple[int, int, int]:
     """(index, width, height) saved for a camera source such as "cam1".
 
-    An index of -1 means no device has been chosen for that source yet.
+    An index of -1 means no device has been chosen for that source yet. A
+    size saved larger than MAX_WIDTH x MAX_HEIGHT comes back fitted within it.
     """
     cfg = configparser.ConfigParser()
     if os.path.exists(_CAM_CFG_PATH):
         cfg.read(_CAM_CFG_PATH)
-    return (
-        cfg.getint("CAMERA", f"{source}_index", fallback=-1),
-        cfg.getint("CAMERA", f"{source}_width", fallback=640),
-        cfg.getint("CAMERA", f"{source}_height", fallback=480),
-    )
+    width, height = fit_size(cfg.getint("CAMERA", f"{source}_width", fallback=640),
+                             cfg.getint("CAMERA", f"{source}_height", fallback=480))
+    return cfg.getint("CAMERA", f"{source}_index", fallback=-1), width, height
 
 
 def save_camera_config(source: str, index: int, width: int, height: int):
@@ -69,6 +85,7 @@ def save_camera_config(source: str, index: int, width: int, height: int):
         cfg.read(_CAM_CFG_PATH)
     if not cfg.has_section("CAMERA"):
         cfg.add_section("CAMERA")
+    width, height = fit_size(int(width), int(height))
     cfg.set("CAMERA", f"{source}_index", str(int(index)))
     cfg.set("CAMERA", f"{source}_width", str(int(width)))
     cfg.set("CAMERA", f"{source}_height", str(int(height)))

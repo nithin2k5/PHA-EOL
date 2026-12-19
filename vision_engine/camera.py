@@ -17,6 +17,10 @@ Media Foundation and never deliver a frame.
 A camera with picture controls saved (camera 2, see config.py) has them set
 on the device as it opens, and Camera Configuration changes them on the live
 stream while the operator watches the picture.
+
+No frame larger than config.MAX_WIDTH x MAX_HEIGHT reaches the application:
+larger sizes are not offered or asked for, and a camera that sends larger
+frames anyway has each one shrunk to fit as it is read.
 """
 import threading
 import time
@@ -25,7 +29,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from .config import picture_controls_for
+from .config import fit_size, picture_controls_for
 
 _REGISTRY_LOCK = threading.Lock()
 _STREAMS: dict = {}
@@ -52,24 +56,25 @@ def _shrunk(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
                       interpolation=cv2.INTER_AREA)
 
 
-# Frame sizes a camera may offer; probe() finds which it really delivers
+def fit_frame(frame: np.ndarray) -> np.ndarray:
+    """`frame`, shrunk to fit_size() when it is larger."""
+    h, w = frame.shape[:2]
+    size = fit_size(w, h)
+    if size == (w, h):
+        return frame
+    return cv2.resize(frame, size, interpolation=cv2.INTER_AREA)
+
+
+# Frame sizes a camera may offer, none past fit_size(); probe() finds which
+# it really delivers
 SIZES = [(320, 240), (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 960),
-         (1600, 1200), (1920, 1080), (2560, 1440), (3840, 2160)]
+         (1920, 1080)]
 
 
 # Reads tried for a device's first frame: a camera may give none for its
 # first few while it starts up
 _FIRST_FRAME_TRIES = 20
 _BACKEND_NAMES = {cv2.CAP_MSMF: "Media Foundation", cv2.CAP_DSHOW: "DirectShow"}
-
-
-# Frames larger than full HD are asked for at this rate. Every frame is
-# decoded on the processor, and on the line PC's two-core i3 camera 1's 4K
-# stream at its own 22 fps took 31% of the PC; at 15 fps it takes 12%
-# (tools/camera_load_test.py). Decoding on the graphics chip saved nothing
-# there and took 9-12 s to open the camera.
-_LARGE_FRAME = 1920 * 1080
-_LARGE_FRAME_FPS = 15
 
 
 def _first_frame(cap):
@@ -98,8 +103,6 @@ def _open(index: int, api: int, width: int = 0, height: int = 0):
         if width and height:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-            if width * height > _LARGE_FRAME:
-                cap.set(cv2.CAP_PROP_FPS, _LARGE_FRAME_FPS)
         frame = _first_frame(cap)
     except cv2.error:
         frame = None
@@ -130,8 +133,9 @@ def _open_any(index: int, width: int = 0, height: int = 0, log=None):
 
 def open_capture(index: int, width: int = 0, height: int = 0, log=None):
     """An opened cv2.VideoCapture for `index` that has delivered a frame,
-    asked for this frame size, or None if no backend gets a picture from the
-    device. `log`, a list, gets a line for each backend tried."""
+    asked for this frame size (see fit_size()), or None if no backend gets a
+    picture from the device. `log`, a list, gets a line for each backend tried."""
+    width, height = fit_size(width, height)
     return _open_any(index, width, height, log)[0]
 
 
@@ -268,8 +272,9 @@ def probe(index: int, log=None) -> Optional[dict]:
     cap, frame, api = _open_any(index, log=log)
     if cap is None:
         return None
-    # Its own size counts, so a camera with none of SIZES is still found
-    sizes = [(frame.shape[1], frame.shape[0])]
+    # Its own size counts, so a camera with none of SIZES is still found;
+    # one larger than allowed counts as the size its frames are shrunk to
+    sizes = [fit_size(frame.shape[1], frame.shape[0])]
     try:
         for w, h in SIZES:
             if (w, h) in sizes:
@@ -304,8 +309,7 @@ class CameraStream:
 
     def __init__(self, index: int, width: int, height: int):
         self.index = index
-        self._width = width
-        self._height = height
+        self._width, self._height = fit_size(width, height)
         self._cap = None
         self._frame = None
         self._preview = None
@@ -358,6 +362,7 @@ class CameraStream:
             self._apply_pending()
             ret, frame = self._cap.read()
             if ret and frame is not None:
+                frame = fit_frame(frame)
                 # Shared with the live views uncopied (see peek()), so no
                 # one may draw on it; latest() gives a copy to change
                 frame.flags.writeable = False
