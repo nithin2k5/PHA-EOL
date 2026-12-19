@@ -63,6 +63,15 @@ _FIRST_FRAME_TRIES = 20
 _BACKEND_NAMES = {cv2.CAP_MSMF: "Media Foundation", cv2.CAP_DSHOW: "DirectShow"}
 
 
+# Frames larger than full HD are asked for at this rate. Every frame is
+# decoded on the processor, and on the line PC's two-core i3 camera 1's 4K
+# stream at its own 22 fps took 31% of the PC; at 15 fps it takes 12%
+# (tools/camera_load_test.py). Decoding on the graphics chip saved nothing
+# there and took 9-12 s to open the camera.
+_LARGE_FRAME = 1920 * 1080
+_LARGE_FRAME_FPS = 15
+
+
 def _first_frame(cap):
     for _ in range(_FIRST_FRAME_TRIES):
         ok, frame = cap.read()
@@ -89,6 +98,8 @@ def _open(index: int, api: int, width: int = 0, height: int = 0):
         if width and height:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if width * height > _LARGE_FRAME:
+                cap.set(cv2.CAP_PROP_FPS, _LARGE_FRAME_FPS)
         frame = _first_frame(cap)
     except cv2.error:
         frame = None
