@@ -131,12 +131,64 @@ _PROPS = {"saturation": cv2.CAP_PROP_SATURATION,
           "focus": cv2.CAP_PROP_FOCUS}
 
 
-def apply_controls(cap, controls: dict):
+def _accepts(cap, prop, value) -> bool:
+    try:
+        return bool(cap.set(prop, float(value)))
+    except cv2.error:
+        return False
+
+
+def _largest_accepted(cap, prop, below: int) -> Optional[int]:
+    """The largest whole value under `below` the camera takes for `prop`,
+    left set on it; None if it takes not even 0. A camera refuses a value
+    past the top of its range and keeps the one it had."""
+    if not _accepts(cap, prop, 0):
+        return None
+    lo, hi = 0, int(below)          # lo taken, hi refused
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if _accepts(cap, prop, mid):
+            lo = mid
+        else:
+            hi = mid
+    _accepts(cap, prop, lo)
+    return lo
+
+
+def set_within(cap, prop, value) -> Optional[int]:
+    """Set `prop` to `value`, or to the top of the camera's range when that
+    is past it; the value set, None if the camera takes none."""
+    if _accepts(cap, prop, value):
+        return int(value)
+    return _largest_accepted(cap, prop, int(value))
+
+
+# Past the top of any camera's saturation range
+_SATURATION_LIMIT = 1024
+
+
+def saturation_top(cap) -> Optional[int]:
+    """The top of the camera's saturation range, found by trying values,
+    which leaves saturation there: set it again after. None if the camera
+    takes no saturation. Media Foundation reports no range, and cameras
+    differ: one takes 0-100, another 0-255."""
+    if _accepts(cap, cv2.CAP_PROP_SATURATION, _SATURATION_LIMIT):
+        return _SATURATION_LIMIT
+    return _largest_accepted(cap, cv2.CAP_PROP_SATURATION, _SATURATION_LIMIT)
+
+
+def apply_controls(cap, controls: dict) -> dict:
     """Set picture controls on an open capture, best effort: cameras offer
     different ones. None leaves exposure, white balance and focus to the
-    camera's auto, and saturation as it is."""
+    camera's auto, and saturation as it is. A saturation past the top of the
+    camera's range is set at the top. Gives {"saturation": the value set}
+    when one was, as Media Foundation reads back the camera's default
+    rather than what it has."""
+    done = {}
     if "saturation" in controls and controls["saturation"] is not None:
-        cap.set(cv2.CAP_PROP_SATURATION, float(controls["saturation"]))
+        sat = set_within(cap, cv2.CAP_PROP_SATURATION, round(controls["saturation"]))
+        if sat is not None:
+            done["saturation"] = sat
     if "exposure" in controls:
         if controls["exposure"] is None:
             # DirectShow's convention, which Media Foundation reads as on/off
@@ -156,6 +208,7 @@ def apply_controls(cap, controls: dict):
         else:
             cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
             cap.set(cv2.CAP_PROP_FOCUS, float(controls["focus"]))
+    return done
 
 
 def read_controls(cap) -> dict:
@@ -258,6 +311,9 @@ class CameraStream:
         self._pending = None
         self._controls_at_open = {}
         self._controls_seen = {}
+        self._set = {}              # what apply_controls() set (see there)
+        self._find_range = False
+        self._saturation_top = None
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -275,7 +331,8 @@ class CameraStream:
             # Autofocus unless a fixed focus is saved: OpenCV leaves focus
             # where the last program put it, often out of focus, where the
             # Windows Camera app turns autofocus on
-            apply_controls(cap, {"focus": None, **picture_controls_for(self.index)})
+            self._set = apply_controls(cap, {"focus": None,
+                                             **picture_controls_for(self.index)})
             self._controls_seen = read_controls(cap)
         else:
             self._running = False
@@ -316,8 +373,21 @@ class CameraStream:
     def _apply_pending(self):
         with self._controls_lock:
             controls, self._pending = self._pending, None
-        if controls is not None and self._cap is not None:
-            apply_controls(self._cap, controls)
+            find, self._find_range = self._find_range, False
+        if self._cap is None:
+            return
+        if find:
+            self._saturation_top = saturation_top(self._cap)
+            # Finding the top left saturation there: put back the one set,
+            # else the camera's own, unless another is about to be set
+            if self._saturation_top is not None and \
+                    (controls or {}).get("saturation") is None:
+                sat = self._set.get("saturation",
+                                    self._controls_at_open.get("saturation"))
+                if sat is not None:
+                    controls = {**(controls or {}), "saturation": sat}
+        if controls is not None:
+            self._set.update(apply_controls(self._cap, controls))
             self._controls_seen = read_controls(self._cap)
 
     # ── picture controls ────────────────────────────────────────────────────
@@ -328,8 +398,21 @@ class CameraStream:
             self._pending = {**(self._pending or {}), **controls}
 
     def controls(self) -> dict:
-        """The picture controls as the camera last reported them."""
-        return dict(self._controls_seen)
+        """The picture controls as the camera last reported them, and the
+        saturation as last set, which Media Foundation doesn't report."""
+        return {**self._controls_seen, **self._set}
+
+    def find_saturation_range(self):
+        """Find the top of the camera's saturation range, between frames;
+        saturation_range() gives it once found."""
+        with self._controls_lock:
+            self._find_range = True
+
+    def saturation_range(self) -> Optional[Tuple[int, int]]:
+        """(0, top) of the camera's saturation, once found; None until then
+        or if the camera takes none."""
+        top = self._saturation_top
+        return None if top is None else (0, top)
 
     def controls_at_open(self) -> dict:
         """The picture controls the camera had before any were set on it."""

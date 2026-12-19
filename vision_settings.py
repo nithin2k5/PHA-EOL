@@ -3351,7 +3351,7 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
     saved_controls = load_picture_controls(source) if tuned else {}
     # "shown" once the sliders start from what the camera has; "kept" on Save
     pic = {"touched": False, "shown": saved_controls.get("saturation") is not None,
-           "kept": False}
+           "kept": False, "ranged": None}
     sat_var = tk.DoubleVar(value=saved_controls.get("saturation") or 128)
     exp_auto = tk.BooleanVar(value=saved_controls.get("exposure") is None)
     exp_var = tk.DoubleVar(value=saved_controls.get("exposure") or -6)
@@ -3387,6 +3387,21 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         if stream["s"] is not None:
             stream["s"].set_controls(_controls_now())
 
+    def _fit_saturation(s):
+        """Fit the saturation slider to the camera's range, once found: a
+        camera refuses a value past its top and keeps the one it had, so a
+        0-255 slider on a 0-100 camera did nothing past 100."""
+        if pic["ranged"] is not s:
+            pic["ranged"] = s
+            s.find_saturation_range()
+            return
+        rng = s.saturation_range()
+        if rng is None or float(pic_rows["saturation"][1].cget("to")) == rng[1]:
+            return
+        pic_rows["saturation"][1].config(from_=rng[0], to=rng[1])
+        sat_var.set(min(max(sat_var.get(), rng[0]), rng[1]))
+        _show_controls()
+
     def _picture_from_camera(s):
         """Start the sliders from what the camera has, unless saved ones are."""
         seen = s.controls()
@@ -3395,7 +3410,6 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         pic["shown"] = True
         if seen.get("saturation") is not None:
             sat_var.set(seen["saturation"])
-            pic_rows["saturation"][1].config(to=max(255, seen["saturation"]))
         if saved_controls.get("exposure") is None and -13 <= seen.get("exposure", 1) <= 0:
             exp_var.set(seen["exposure"])
         if saved_controls.get("white_balance") is None and \
@@ -3622,10 +3636,13 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
                 preview.set_hint("%d x %d" % (frame.shape[1], frame.shape[0]))
                 if tuned:
                     _picture_from_camera(s)
+                    _fit_saturation(s)
                     # A camera may refuse or round a setting
                     seen = s.controls()
+                    rng = s.saturation_range()
                     pic_seen.config(text="Camera reports: " + ", ".join(
-                        "%s %g" % (name.replace("_", " "), v) for name, v in seen.items()))
+                        "%s %g" % (name.replace("_", " "), v) for name, v in seen.items())
+                        + ("" if rng is None else "; saturation range %d-%d" % rng))
             elif not s.is_alive():
                 preview.set_image(None)
                 preview.set_placeholder("Camera %d is not delivering frames."
