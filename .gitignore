@@ -29,3 +29,6 @@ vision_models/
 
 # install.sh build environment and output
 /build/
+
+# Part images drawn by seed.py
+seed_images/
