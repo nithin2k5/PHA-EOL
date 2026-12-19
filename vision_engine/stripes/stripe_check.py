@@ -64,6 +64,10 @@ from .. import camera, captures
 from ..config import ROOT_DIR, load_camera_config
 
 _MODELS_ROOT = os.path.join(ROOT_DIR, "vision_models")
+
+# The last picture a stripe group couldn't be read from, with its ROIs and
+# the reason, kept so it can be looked into away from the line
+FAILED_READ_DIR = os.path.join(ROOT_DIR, "logs", "stripe_read_failed")
 # Each camera's stripe parts, in a folder of their own. Camera 2's stay
 # where they were before camera 1 had a stripe check too.
 _MODEL_FOLDERS = {"cam2": "stripes"}
@@ -401,7 +405,11 @@ class StripeCheck:
     # ── Teaching and inspection, with this camera's colours ─────────────────
 
     def read_group(self, frame, roi, area=None, body=None, colour=None, count=None):
-        return read_group(frame, roi, area, body, colour, count, presets=self.presets)
+        try:
+            return read_group(frame, roi, area, body, colour, count, presets=self.presets)
+        except ValueError as e:
+            _keep_failed_read(self.source, frame, roi, area, body, colour, count, e)
+            raise
 
     def teach(self, part_number: str, frames, groups: List[dict]) -> dict:
         """Teach a good part's stripe groups (see teach()) and save them."""
@@ -583,6 +591,23 @@ def _check_boxes(box: Optional[dict], area: Optional[dict]):
         raise ValueError("The stripes ROI is too small. Draw it round the whole stripe group.")
     if not _contains(_rect(area), _rect(box)):
         raise ValueError("The stripes ROI must lie inside the cable ROI.")
+
+
+def _keep_failed_read(source, frame, roi, area, body, colour, count, error) -> None:
+    """Save a picture a group couldn't be read from, with its ROIs and the
+    reason, over the last one (see FAILED_READ_DIR). Never raises: it is
+    only kept to be looked into."""
+    try:
+        os.makedirs(FAILED_READ_DIR, exist_ok=True)
+        cv2.imwrite(os.path.join(FAILED_READ_DIR, "frame.png"), frame)
+        with open(os.path.join(FAILED_READ_DIR, "read.json"), "w", encoding="utf-8") as f:
+            json.dump({"time": datetime.now().isoformat(timespec="seconds"),
+                       "camera": source, "frame_size": [frame.shape[1], frame.shape[0]],
+                       "cable_roi": area, "stripes_roi": roi, "body": body,
+                       "colour": colour, "count": count, "error": str(error)},
+                      f, indent=2, default=str)
+    except Exception as e:
+        print(f"[STRIPES] could not keep the failed read: {e}")
 
 
 def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,

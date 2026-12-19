@@ -32,3 +32,6 @@ vision_models/
 
 # Part images drawn by seed.py
 seed_images/
+
+# The last picture a stripe group could not be read from - local to each machine
+logs/stripe_read_failed/
