@@ -2437,17 +2437,28 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
     rail_canvas.bind("<Leave>", lambda e: rail_canvas.unbind_all("<MouseWheel>"))
 
     s1, b1 = _step(rail, 1, "Part number")
-    master_parts = _fetch_master_parts()
-    ent_pno = _PnoField(s1, master_parts)
+    # Fetched on a thread: it can take as long as the database's connect
+    # timeout, and the window would not answer meanwhile
+    ent_pno = _PnoField(s1, None, loading=True)
     ent_pno.pack(fill="x", ipady=5)
     pno_note = tk.Label(s1, text="", bg=BG, fg=TXT_FAINT, font=(FONT, 10),
                         anchor="w", wraplength=270, justify="left")
     pno_note.pack(fill="x", pady=(4, 0))
-    if master_parts is None:
-        tk.Label(s1, text="Could not reach the model master — a typed value won't "
-                          "be checked against it.",
-                 bg=BG, fg=WARN, font=(FONT, 10), wraplength=270,
-                 justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+    master_note = tk.Label(s1, text="Loading part numbers from the model master…",
+                           bg=BG, fg=TXT_FAINT, font=(FONT, 10), wraplength=270,
+                           justify="left", anchor="w")
+    master_note.pack(fill="x", pady=(2, 0))
+
+    def _master_loaded(master_parts):
+        if not alive["v"]:
+            return
+        if master_parts is None:
+            master_note.config(text="Could not reach the model master — a typed value "
+                                    "won't be checked against it.", fg=WARN)
+        else:
+            master_note.pack_forget()
+        _refresh_gates()
+
     if reteach:
         ent_pno.set(part_number)
         ent_pno.lock()
@@ -2772,6 +2783,8 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
         return odd
 
     def _save():
+        if saving["on"]:
+            return
         pno = ent_pno.get().strip()
         rois = [r["roi"] for r in refs]
         if not (pno and len(refs) >= MIN_REFS and all(rois)):
@@ -2808,19 +2821,46 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
                     "Inspection will fail if the template does not fit a live frame.\n\n"
                     "Save anyway?" % (rw, rh, cw, ch), parent=win):
                 return
-        try:
-            ctrl.build_and_save_model(
-                part_number=pno, images=[r["img"] for r in refs],
-                roi=rois, match_threshold=float(threshold))
-        except Exception as e:
-            messagebox.showerror("Save Failed", str(e), parent=win)
-            return
-        result["saved"] = pno
-        _close()
+        # Enhancing and cropping each 4K reference takes a while: done on a
+        # thread, so the window keeps answering; Cancel and closing wait
+        images = [r["img"] for r in refs]
+        done = {}
 
+        def _work():
+            try:
+                ctrl.build_and_save_model(part_number=pno, images=images,
+                                          roi=rois, match_threshold=float(threshold))
+                done["ok"] = True
+            except Exception as e:
+                done["why"] = str(e) or type(e).__name__
+
+        def _wait():
+            if not done:
+                win.after(60, _wait)
+                return
+            saving["on"] = False
+            win.config(cursor="")
+            if "why" in done:
+                _set_btn_enabled(btn_cancel, True)
+                _refresh_gates()
+                messagebox.showerror("Save Failed", done["why"], parent=win)
+                return
+            result["saved"] = pno
+            _close()
+
+        saving["on"] = True
+        _set_btn_enabled(btn_save, False)
+        _set_btn_enabled(btn_cancel, False)
+        win.config(cursor="watch")
+        threading.Thread(target=_work, daemon=True).start()
+        win.after(60, _wait)
+
+    saving = {"on": False}
     btn_save.configure(command=_save)
 
     def _close():
+        if saving["on"]:
+            return      # closed when the save ends
         alive["v"] = False
         if stream["s"] is not None:
             try:
@@ -2838,7 +2878,10 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
             win.grab_release()
         except Exception:
             pass
-        win.destroy()
+        # Destroyed once the button pressed has finished its click (see
+        # _open_stripe_teach)
+        win.withdraw()
+        win.after_idle(win.destroy)
 
     btn_cancel.configure(command=_close)
     win.protocol("WM_DELETE_WINDOW", _close)
@@ -2879,6 +2922,7 @@ def _open_teach_wizard(parent, ctrl, part_number=None):
     _paint_crops()
     _refresh_gates()
     _tick()
+    ent_pno.load_in_background(win, _master_loaded)
 
     parent.wait_window(win)
     return result["saved"]
@@ -3830,13 +3874,23 @@ def _open_stripe_teach(parent, check, part_number=None):
         return lbl
 
     s1, b1 = _step(rail, 1, "Part number")
-    master_parts = _fetch_master_parts()
-    ent_pno = _PnoField(s1, master_parts)
+    # Fetched on a thread: it can take as long as the database's connect
+    # timeout, and the window would not answer meanwhile
+    ent_pno = _PnoField(s1, None, loading=True)
     ent_pno.pack(fill="x", ipady=5)
     pno_note = _note(s1, "")
-    if master_parts is None:
-        _note(s1, "Could not reach the model master — a typed value won't be "
-                  "checked against it.", WARN)
+    master_note = _note(s1, "Loading part numbers from the model master…")
+
+    def _master_loaded(master_parts):
+        if not alive["v"]:
+            return
+        if master_parts is None:
+            master_note.config(text="Could not reach the model master — a typed value "
+                                    "won't be checked against it.", fg=WARN)
+        else:
+            master_note.pack_forget()
+        _refresh_gates()
+
     if reteach:
         ent_pno.set(part_number)
         ent_pno.lock()
@@ -4099,10 +4153,14 @@ def _open_stripe_teach(parent, check, part_number=None):
     def _paint_banner():
         g = _group()
         n = (active["i"] or 0) + 1
-        if live["on"]:
+        if capturing["on"]:
+            text, fill = "Capturing the good part…", ui.SUBTLE
+        elif live["on"]:
             text, fill = "Live view — put a good part in the fixture and press Capture Frame", ui.SUBTLE
         elif state["frame"] is None:
             text, fill = "Capture a good part, or import a photo of one", ui.SUBTLE
+        elif reading["on"]:
+            text, fill = "Reading the stripes…", ui.SUBTLE
         elif g is None:
             if all(_ready(x) for x in groups):
                 text, fill = "Every group is ready — press Save", ui.SUCCESS_SOFT
@@ -4150,19 +4208,66 @@ def _open_stripe_teach(parent, check, part_number=None):
         view.set_outlines([o for other in groups for o in other["outlines"]])
         view.set_hint("Scroll to zoom  ·  right-drag to move")
 
-    def _analyse(g):
-        """Read the group inside its ROIs, as saving would."""
-        g["model"], g["outlines"], g["error"] = None, [], None
-        if state["frame"] is None or g["roi"] is None or g["area"] is None:
-            return
+    def _read(frame, g):
+        """What reading group `g` inside its ROIs gives, as saving would:
+        {"model", "outlines", "error", "count"}. Touches no widget, so it
+        can run on a thread."""
+        out = {"model": None, "outlines": [], "error": None, "count": g["count"]}
+        if frame is None or g["roi"] is None or g["area"] is None:
+            return out
         try:
-            g["model"], g["outlines"] = check.read_group(
-                state["frame"], g["roi"], g["area"], body=g["body"], colour=g["colour"])
+            out["model"], out["outlines"] = check.read_group(
+                frame, g["roi"], g["area"], body=g["body"], colour=g["colour"])
         except ValueError as e:
-            g["error"] = str(e)
-            return
+            out["error"] = str(e)
+            return out
         # The colours are left to the operator; only the count is filled in
-        g["count"] = g["count"] or g["model"]["count"]
+        out["count"] = g["count"] or out["model"]["count"]
+        return out
+
+    # Reading stripes on a 4K frame takes over a second a group, so it is
+    # done on a thread and the window keeps answering. A newer read
+    # supersedes one still running.
+    reading = {"on": False, "gen": 0}
+
+    def _analyse_async(targets, then=None):
+        """Read `targets`, groups, afresh from the frame, then call `then`."""
+        reading["gen"] += 1
+        gen = reading["gen"]
+        frame = state["frame"]
+        jobs = [(g, dict(g)) for g in targets]
+        for g in targets:
+            # Not ready, so Save stays off, until read from this frame
+            g["model"], g["outlines"], g["error"] = None, [], None
+        out = {}
+
+        def _work():
+            try:
+                out["res"] = [_read(frame, snap) for _g, snap in jobs]
+            except Exception as e:
+                out["res"] = [{"model": None, "outlines": [], "count": snap["count"],
+                               "error": "%s: %s" % (type(e).__name__, e)}
+                              for _g, snap in jobs]
+
+        def _wait():
+            if not alive["v"] or reading["gen"] != gen:
+                return
+            if "res" not in out:
+                win.after(50, _wait)
+                return
+            reading["on"] = False
+            win.config(cursor="")
+            for (g, _snap), res in zip(jobs, out["res"]):
+                g.update(res)
+            if then is not None:
+                then()
+            _refresh_all()
+
+        reading["on"] = True
+        win.config(cursor="watch")
+        threading.Thread(target=_work, daemon=True).start()
+        _refresh_all()
+        win.after(50, _wait)
 
     def _refresh_all():
         _paint_groups()
@@ -4203,8 +4308,7 @@ def _open_stripe_teach(parent, check, part_number=None):
                 draw["mode"] = "box"
             # Counted afresh from the new ROIs
             g["count"] = None
-            _analyse(g)
-            _refresh_all()
+            _analyse_async([g])
 
     def _set_mode(mode):
         draw["mode"] = mode
@@ -4309,12 +4413,16 @@ def _open_stripe_teach(parent, check, part_number=None):
                                     count=g.get("stripe_count"))
                          for g in stripe_check.groups_of(previous)] or [_new_group()]
             reloaded = True
-        for g in groups:
-            _analyse(g)
         # A re-teach opens on group 1, so its ROIs can be checked against the
-        # new picture; otherwise straight on to the first group still to do
-        active["i"] = 0 if reloaded else _first_unready()
+        # new picture; otherwise on to the first group still to do, once read
+        active["i"] = 0
         draw["mode"] = _start_mode(_group())
+
+        def _read_done():
+            if not reloaded:
+                active["i"] = _first_unready()
+                draw["mode"] = _start_mode(_group())
+        _analyse_async(groups, _read_done)
         view.set_image(img, keep_roi=False)
         short = label if len(label) <= 24 else label[:21] + "…"
         frame_lbl.config(text="%s  ·  %d x %d" % (short, img.shape[1], img.shape[0]))
@@ -4322,23 +4430,45 @@ def _open_stripe_teach(parent, check, part_number=None):
         _set_live(False)
         _scroll_to(s3)
 
+    capturing = {"on": False}
+
     def _capture():
         s = stream["s"]
-        if s is None:
+        if s is None or capturing["on"]:
             return
         # Several frames in a row, as the marker app teaches from several
-        # auto samples
-        win.config(cursor="watch")
-        win.update_idletasks()
-        try:
-            frames = stripe_check.capture_frames(s)
-        finally:
+        # auto samples; waited for on a thread, so the window keeps answering
+        got = {}
+
+        def _work():
+            try:
+                got["frames"] = stripe_check.capture_frames(s)
+            except Exception:
+                got["frames"] = []
+
+        def _wait():
+            if not alive["v"]:
+                return
+            if "frames" not in got:
+                win.after(50, _wait)
+                return
+            capturing["on"] = False
             win.config(cursor="")
-        if not frames:
-            messagebox.showwarning("Capture", "No frame from %s yet." % cam_name,
-                                   parent=win)
-            return
-        _use_frame(frames[0], "camera %d" % cam["index"], frames)
+            _set_btn_enabled(btn_capture, True)
+            frames = got["frames"]
+            if not frames:
+                _paint_banner()
+                messagebox.showwarning("Capture", "No frame from %s yet." % cam_name,
+                                       parent=win)
+                return
+            _use_frame(frames[0], "camera %d" % cam["index"], frames)
+
+        capturing["on"] = True
+        win.config(cursor="watch")
+        _set_btn_enabled(btn_capture, False)
+        _paint_banner()
+        threading.Thread(target=_work, daemon=True).start()
+        win.after(50, _wait)
 
     def _import():
         path = filedialog.askopenfilename(
@@ -4476,6 +4606,7 @@ def _open_stripe_teach(parent, check, part_number=None):
     _paint_zoom()
     _refresh_all()
     _tick()
+    ent_pno.load_in_background(win, _master_loaded)
 
     parent.wait_window(win)
     return result["saved"]
