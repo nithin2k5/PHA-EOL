@@ -55,6 +55,10 @@ DEFAULT_DETECTION = {
     "min_edge_strength": 3.0,      # minimum Lab gradient of cable edges (colour-independent)
     "glare_max": 0.10,             # fraction of region columns blinded by reflection tolerated
     "glare_v": 245,                # pixel value treated as saturated
+    "highlight_l": 25.0,           # band rows this much brighter (L*) than the median row are a reflection
+                                   # along the cable, left out of stripe coverage like glare
+    "highlight_max_px": 0,         # bright lines along the cable up to this thick are taken out when
+                                   # finding its edges; 0 = off (keep below the narrowest cable)
     "dark_max": 0.98,              # fraction of near-black pixels in whole ROI -> underexposed
     "lighting_tol_l": 10.0,        # fixture brightness change vs teach (L*) -> INDETERMINATE
     "marginal_factor": 1.35,       # colour distance between 1.0 and this -> INDETERMINATE

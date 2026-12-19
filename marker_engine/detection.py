@@ -268,6 +268,9 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
         return m
 
     lab = bgr_to_lab(cv2.GaussianBlur(roi_bgr, (0, 0), 1.2))
+    # The cable's outline is looked for in a copy without thin bright lines
+    # across it (see _without_highlights); its stripes and colours in `lab`.
+    edge_lab = _without_highlights(roi_bgr, lab, int(cfg["highlight_max_px"] or 0))
 
     # -- width bounds -----------------------------------------------------------
     wmin = cfg["min_cable_width_frac"] * rh
@@ -281,7 +284,7 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     # -- rotation search (half resolution) ------------------------------------
     # coarse search on roughly 400 x 60 px, but keep the cable at least ~6 px wide
     ds = int(max(1, min(np.ceil(max(rw / 400.0, rh / 60.0)), round(wmin / 6.0))))
-    lab_s = cv2.resize(lab, (rw // ds, rh // ds), interpolation=cv2.INTER_AREA) if ds > 1 else lab
+    lab_s = cv2.resize(edge_lab, (rw // ds, rh // ds), interpolation=cv2.INTER_AREA) if ds > 1 else edge_lab
 
     def pair_score(img, angle, w_lo, w_hi):
         rimg = _rotate(img, angle)
@@ -318,7 +321,7 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     coarse = best[1]
     best = None
     for a in (coarse - 0.25, coarse, coarse + 0.25) if ds > 1 else (coarse,):
-        bp, _ = pair_score(lab, a, wmin, wmax)
+        bp, _ = pair_score(edge_lab, a, wmin, wmax)
         if bp and (best is None or bp[0] > best[0]):
             best = (bp[0], a)
     angle = best[1] if best else coarse
@@ -327,10 +330,11 @@ def detect(frame: np.ndarray, recipe, expected_width: float | None = None) -> Me
     rot_m = rotation_matrix((rw / 2.0, rh / 2.0), angle)
     inv_m = invert_affine(rot_m)
     s_lab = _rotate(lab, angle)
+    s_edge = _rotate(edge_lab, angle) if edge_lab is not lab else s_lab
     s_bgr = _rotate(roi_bgr, angle)
-    grad = _gradient_across(s_lab)
+    grad = _gradient_across(s_edge)
     prof = grad.mean(axis=1)
-    bp = _best_pair(prof, wmin, wmax, _row_variation(s_lab), _signed_l_profile(s_lab))
+    bp = _best_pair(prof, wmin, wmax, _row_variation(s_edge), _signed_l_profile(s_edge))
     if bp is None:
         m.presence = UNCERTAIN
         m.issues.append("cable edges found at low resolution only - presence uncertain")
@@ -493,6 +497,12 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
     glare = (vmax >= cfg["glare_v"]) & (vmin >= cfg["glare_v"] - 40)
     glare = cv2.dilate(glare.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     valid = ~glare
+    # A glossy cable reflects the light in a bright line along its length,
+    # through the stripes as well as the body. Short of saturating, it is not
+    # glare above, but the stripes show little of their colour on it, so its
+    # rows would take a stripe's coverage below min_coverage. They are left
+    # out like glare: of the coverage, the noise statistics and the body.
+    valid[_highlight_rows(band_lab, x0, x1, cfg)] = False
 
     # -- local body reference & difference map ---------------------------------
     # Real cables pick up reflections of the fixture, so brightness drifts along
@@ -656,6 +666,44 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
         d = float(delta_e_2000(robust_lab(left)[0], robust_lab(right)[0]))
         if d > cfg["body_uniformity_max"]:
             m.issues.append(f"body colour not uniform along cable (dE {d:.0f})")
+
+
+def _without_highlights(roi_bgr: np.ndarray, lab: np.ndarray, max_px: int) -> np.ndarray:
+    """`lab` without bright lines up to ``max_px`` thick across the cable.
+
+    A glossy cable reflects the light in a bright line along its length,
+    whose edges are as strong as the cable's outline: the cable was taken to
+    be the line itself, or the strip of cable on one side of it, and which
+    changed with the noise from frame to frame. A grey opening across the
+    cable takes out any bright line thinner than ``max_px`` and leaves wider
+    shapes as they were, so set below the narrowest cable expected it can't
+    take out the cable, whatever its colour. 0 leaves `lab` as it is.
+    """
+    if max_px < 3:
+        return lab
+    opened = cv2.morphologyEx(roi_bgr, cv2.MORPH_OPEN, np.ones((max_px, 1), np.uint8))
+    return bgr_to_lab(cv2.GaussianBlur(opened, (0, 0), 1.2))
+
+
+def _highlight_rows(band_lab: np.ndarray, x0: int, x1: int, cfg) -> np.ndarray:
+    """Rows of the cable band carrying a reflection along the cable.
+
+    Measured either side of the stripes, where the band is plain body. A row
+    is a highlight when it is ``highlight_l`` L* brighter than the band's
+    median row; with more than a third of the rows that bright the cable is
+    simply lighter in the middle (a grey cable's round shading), and none
+    are taken.
+    """
+    bh, bw = band_lab.shape[:2]
+    rows = np.zeros(bh, bool)
+    cols = np.r_[0:max(0, x0), min(bw, x1):bw]
+    if bh < 4 or len(cols) < 10:
+        return rows
+    row_l = np.median(band_lab[:, cols, 0], axis=1)
+    bright = row_l > np.median(row_l) + cfg["highlight_l"]
+    if bright.sum() * 3 > bh:
+        return rows
+    return bright
 
 
 def _local_reference(band_lab: np.ndarray, valid: np.ndarray, win: int) -> np.ndarray:
