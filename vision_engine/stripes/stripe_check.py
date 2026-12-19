@@ -205,18 +205,25 @@ STRETCH_PX = 150
 # one with more is left as drawn, so other wires nearby stay out of it.
 BENCH_PX = 40
 
-# The stripes go right round the cable, so the stripes ROI drawn round them
-# is about as tall as the cable is wide: the cable is looked for between
-# these shares of the stripes ROI's height. Without the bound, a bright line
-# reflected along a glossy cable has edges as strong as the cable's own, and
-# the engine took the reflection, or the dark strip beside it, for the cable.
+# The stripes go right round the cable, so the cable is no thicker than the
+# stripes ROI drawn round them is tall, and when the ROI is drawn tight, not
+# much thinner: the cable is looked for between these shares of its height.
+# Without the bound, a bright line reflected along a glossy cable has edges
+# as strong as the cable's own, and the engine took the reflection, or the
+# dark strip beside it, for the cable.
 CABLE_IN_STRIPES_ROI = (0.3, 1.2)
 
-# The thickest bright line along the cable, as a share of the stripes ROI's
-# height, that is taken out of the picture the cable's outline is found in
-# (see marker_engine.detection._without_highlights). Below the narrowest
-# cable looked for, so the cable itself is never taken out.
+# A stripes ROI is often drawn loose, two or more times the cable's
+# thickness, so the narrowest cable looked for is never more than this.
+NARROWEST_CABLE_PX = 8
+
+# The thickest bright line along the cable taken out of the picture the
+# cable's outline is found in (see marker_engine.detection._without_highlights):
+# this share of the stripes ROI's height, but no more than REFLECTION_PX, so
+# it stays below the narrowest cable looked for and the cable itself is
+# never taken out.
 HIGHLIGHT_IN_STRIPES_ROI = 0.35
+REFLECTION_PX = 8
 
 
 @dataclass
@@ -485,7 +492,8 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     """A copy of a recipe whose cable runs across, with the engine's ROI cut
     to the stretch of the cable ROI round the stripes ROI (STRETCH_PX),
     widened to give BENCH_PX of bench either side, and the cable's
-    width bounded by the stripes ROI (CABLE_IN_STRIPES_ROI).
+    width bounded by the stripes ROI (CABLE_IN_STRIPES_ROI,
+    NARROWEST_CABLE_PX).
 
     The ROIs are in the recipe's image size; the frame's size, which the
     engine scales them to, is only used to keep the widened ROI inside it.
@@ -501,11 +509,11 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     y1 = min(ih, max(ay + ah, sy + sh + bench))
     local.roi = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
     low, high = CABLE_IN_STRIPES_ROI
-    local.detection["min_cable_width_frac"] = low * sh / (y1 - y0)
+    local.detection["min_cable_width_frac"] = min(low * sh, NARROWEST_CABLE_PX) / (y1 - y0)
     local.detection["max_cable_width_frac"] = min(0.95, high * sh / (y1 - y0))
     # Thinner than the narrowest cable looked for, so only a reflection
     # along the cable is taken out when finding its outline
-    local.detection["highlight_max_px"] = int(HIGHLIGHT_IN_STRIPES_ROI * sh)
+    local.detection["highlight_max_px"] = int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX))
     return local
 
 
@@ -607,8 +615,8 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
     if m.issues:
         raise ValueError(m.issues[0][0].upper() + m.issues[0][1:] + ".")
     if not m.stripes:
-        raise ValueError("No stripes found in the stripes ROI. Draw it close round the "
-                         "stripes, about as tall as the cable is thick.")
+        raise ValueError("No stripes found in the stripes ROI. Draw it round the "
+                         "stripes, with a little cable either side.")
     if count is not None and len(m.stripes) != count:
         raise ValueError("%d stripes found, but %d are expected. Check the ROIs and the "
                          "lighting; stripes that touch can't be told apart."
@@ -748,7 +756,8 @@ def _located(frame: np.ndarray, recipe: Recipe, presets: PresetStore) -> Optiona
     return place
 
 
-def _places(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool):
+def _places(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool,
+            held: Optional[dict] = None):
     """Where to judge a group, turned so its cable runs across, in order of
     trying: (recipe, whether to cut it to the stretch round its stripes).
 
@@ -761,28 +770,45 @@ def _places(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool)
     A black, grey or white stripe can't be looked for by its colour, so its
     group is judged where it was taught and, failing that, along the whole
     cable ROI as before stretches were used.
+
+    `held`, kept by the caller from frame to frame, holds the stripes where
+    they were last found until they move a quarter of the stripes ROI: with
+    noise the colour search can flip between two places a few pixels apart,
+    and the stripes would then seem to move between frames that the
+    inspection cycle needs to be still.
     """
     if not roam:
         return [(recipe, True)]
     ref = recipe.stripe_reference(presets)
     if ref is not None and not ref.achromatic:
         located = _located(frame, recipe, presets)
+        if located is not None and held is not None:
+            last = held.get("place")
+            if last is not None and _near(last.inspection_region, located.inspection_region):
+                located = last
+            held["place"] = located
         return [(located if located is not None else recipe, True)]
     whole = recipe.copy()
     whole.inspection_region = whole.roi
     return [(recipe, True), (whole, False)]
 
 
-def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool = False):
+def _near(a, b) -> bool:
+    """True if stripes ROI b is within a quarter of its size of a."""
+    return abs(a[0] - b[0]) <= a[2] / 4 and abs(a[1] - b[1]) <= a[3] / 4
+
+
+def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool = False,
+           held: Optional[dict] = None):
     """The engine's measurement and verdict for one group in one frame.
 
     With `roam`, the group's stripes are looked for along its whole cable
     ROI (see _places): the first place they pass is taken, and if they pass
-    nowhere, the verdict of the first place tried.
+    nowhere, the verdict of the first place tried. `held` is as in _places.
     """
     turned_frame, turned = _orient(frame, recipe)
     first = None
-    for place, cut in _places(turned_frame, turned, presets, roam):
+    for place, cut in _places(turned_frame, turned, presets, roam, held):
         if cut:
             place = _local(place, turned_frame.shape[1], turned_frame.shape[0])
         m = detect(turned_frame, place)
@@ -908,6 +934,8 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
     fed = [[] for _ in groups]
     # Each group's last set of frames that disagreed, judged if no set agrees
     mixed = [None] * len(groups)
+    # Where each group's stripes were last found (see _places)
+    held = [{} for _ in groups]
     frame, count = stream.read_after(0, timeout=5.0)
     started = time.time()
     for cycle in cycles:
@@ -923,7 +951,7 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
             if done[i] is not None:
                 continue
             try:
-                m, verdict = _judge(frame, recipe, check.presets, len(groups) == 1)
+                m, verdict = _judge(frame, recipe, check.presets, len(groups) == 1, held[i])
             except SetupError as e:
                 done[i] = GroupResult(ok=False, colour=recipe.stripe_colour,
                                       expected=recipe.stripe_count,
