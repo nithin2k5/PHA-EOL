@@ -21,7 +21,7 @@ from .cap_detector import cap_from_match, detect_cap
 from .cap_reference import CapReference, CapSearch
 from .component_detector import Axis, ComponentDetector, DetectionError
 from .config import AppSettings, ToleranceSettings
-from .foam_detector import analyse_foam, pick
+from .foam_detector import analyse_foam, foam_in_box, pick
 from .image_processor import ImageProcessor, roi_to_pixels, to_bgr
 from .image_validator import check_image_size, check_quality, validate_boundaries
 
@@ -187,7 +187,21 @@ class MeasurementEngine:
         res.marker_half_px = float(max(15.0, 4.0 * w_base))
         res.details.update(conduit_half_width_px=w_base, profiles=prof, foam_score=foam.score,
                            foam_threshold=foam.threshold)
-        if not foam.candidates:
+        box = None if match is None else self._foam_box(axis, s_tip)
+        # Where a foam box was taught, the foam is found by how it looks
+        # there (see foam_in_box), not by its width: what lies behind the
+        # cable can make it look as thick as the foam well past the foam's
+        # ends, and a length measured from that is wrong
+        taught = None if box is None else foam_in_box(prof, box, w_base, cfg, (self.foam or {}).get("look"))
+        if box is not None:
+            if taught is None:
+                raise DetectionError("The foam was not found where it was taught: check that the part "
+                                     "lies in the fixture as taught and the foam is in view.")
+            # Kept with the part when it is taught, to find the foam again
+            res.details.update(foam_method="look", foam_box_from_tip=[
+                round(box[0] - s_tip, 1), round(box[1] - s_tip, 1), round(box[2], 1), round(box[3], 1)],
+                foam_look={"look": taught.look, "half": round(taught.width, 1)})
+        if not foam.candidates and taught is None:
             raise DetectionError("Foam section not found completely inside the region of interest. "
                                  "Check the ROI, lighting and the foam detection settings.")
         cap = cand = None
@@ -195,7 +209,7 @@ class MeasurementEngine:
         expected = self._expected_cap_px()
         if match is not None:
             # The measured foam is the first one after the cap.
-            cand = pick(foam.candidates, s_tail, w_base, hint)
+            cand = taught or pick(foam.candidates, s_tail, w_base, hint)
             if cand is None and hint is not None:
                 raise DetectionError("The foam was not found where it was taught: check that the part "
                                      "lies in the fixture as taught and the foam is in view.")
@@ -214,6 +228,11 @@ class MeasurementEngine:
 
         s1, s2, s3 = cap.start, cand.start, cand.end
         res.points = {k: tuple(axis.point(s)) for k, s in (("P1", s1), ("P2", s2), ("P3", s3))}
+        if cand.centre_t is not None:
+            # On the foam's own centre line, not the traced one: where the
+            # cable's outline is hidden that strays off the part
+            for k, s in (("P2", s2), ("P3", s3)):
+                res.points[k] = tuple(axis.point(s, cand.centre_t - float(axis.offset(s))))
         res.details.update(s=(s1, s2, s3), cap_thick_section=cap.thick_section, cap_method=cap.method)
         if cap.plausible is False:
             res.warnings.append("No cap edge was found at a position consistent with the cap limits; "
@@ -275,6 +294,31 @@ class MeasurementEngine:
         if offsets and s_tip is not None:
             return s_tip + float(offsets[0]), s_tip + float(offsets[1])
         return None
+
+    def _foam_box(self, axis: Axis, s_tip: float | None) -> tuple[float, float, float, float] | None:
+        """The taught foam box along the straight ``axis`` (first s, last s,
+        top t, bottom t), or None. The straight axis, without its traced
+        bend, is the one the profiles' strip_straight is sampled on.
+
+        Kept as distances from the cap's tip (``box_from_tip``), the box
+        moves with the part, which needn't lie in the fixture to the pixel;
+        else it is where it was drawn (``box``), as when teaching."""
+        foam = self.foam or {}
+        from_tip = foam.get("box_from_tip")
+        if from_tip and s_tip is not None:
+            return (s_tip + float(from_tip[0]), s_tip + float(from_tip[1]),
+                    float(from_tip[2]), float(from_tip[3]))
+        box = foam.get("box")
+        if not box:
+            return None
+        x0, y0 = box["x"], box["y"]
+        x1, y1 = x0 + box["width"], y0 + box["height"]
+        st = []
+        for x, y in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+            s, t = axis.project((x, y))
+            st.append((s, t + float(axis.offset(s))))
+        ss, ts = [v[0] for v in st], [v[1] for v in st]
+        return min(ss), max(ss), min(ts), max(ts)
 
     def _expected_cap_px(self) -> tuple[float, float] | None:
         """Generous pixel window for the cap length, from limits and scale."""

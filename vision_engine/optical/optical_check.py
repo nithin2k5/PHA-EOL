@@ -24,10 +24,15 @@ Methodology:
     cap starting exactly at its tip, says which end the cap is at, and types
     A's and B's limits from the drawing. The cap's picture is kept with the
     part: on the line the cap is found by its shape, so the same cap design
-    in another colour is found too.
+    in another colour is found too. A box drawn round the foam is kept too,
+    as distances from the cap's tip, with how the foam looked in it.
   - Inspect: a few camera frames are averaged and measured in the inspection
-    area. OK when A and B are both within their limits, NG when either is
-    out, ERROR when the cap or the foam can't be found or measured reliably.
+    area. The foam is found by its look in the taught box, moved with the
+    cap: not by its width, which a dark slot behind the cable can make look
+    as thick as the foam well past its ends. OK when A and B are both within
+    their limits, NG when either is out, ERROR when the cap or the foam can't
+    be found or measured reliably, or what is in the foam box doesn't look
+    like the taught foam (no foam, or the part far from where it was taught).
 """
 import json
 import os
@@ -477,8 +482,9 @@ class OpticalCheck:
 
         `foam_box`, drawn around the foam, tells the foam from whatever else
         along the cable looks thick (a stretch of conduit, a fitting, hoses
-        crossing it); where the foam was found is kept, as distances from the
-        cap's tip, for the line to find it there again.
+        crossing it, a dark slot behind it); the box is kept as distances
+        from the cap's tip, with how the foam looked in it, for the line to
+        find it there again by its look (see line_foam).
 
         Refused when the part can't be measured; a part measured outside its
         limits is saved, as the operator has been asked to confirm it.
@@ -509,6 +515,13 @@ class OpticalCheck:
             s1, s2, s3 = result.inspection.details["s"]
             model["foam_box"] = {k: int(foam_box[k]) for k in ("x", "y", "width", "height")}
             model["foam_offsets_px"] = [round(s2 - s1, 1), round(s3 - s1, 1)]
+            # The box from the cap's tip, and how the foam looked in it: on
+            # the line the foam is found there by its look (see
+            # engine.foam_detector.foam_in_box)
+            d = result.inspection.details
+            if d.get("foam_box_from_tip"):
+                model["foam_box_from_tip_px"] = d["foam_box_from_tip"]
+                model["foam_look"] = d["foam_look"]
         self.save_model(model)
         return model, result
 
@@ -545,10 +558,8 @@ class OpticalCheck:
             return _error(f"This picture is {w}x{h}, but this part was taught at "
                           f"{fw}x{fh}.", frames)
 
-        offsets = model.get("foam_offsets_px")
         result = self.measure(frames, model["roi"], model["cap_side"], model["cap"],
-                              model["limits"], part_number,
-                              foam={"offsets": offsets} if offsets else None)
+                              model["limits"], part_number, foam=line_foam(model))
         result.processing_time_ms = int((time.time() - start) * 1000)
         print(f"[OPTICAL] {part_number}: {result.judgement} "
               f"({result.seen or result.error}, {result.processing_time_ms} ms)")
@@ -558,6 +569,22 @@ class OpticalCheck:
             if saved:
                 print(f"[OPTICAL] {part_number}: frame saved to {saved}")
         return result
+
+
+def line_foam(model: dict) -> Optional[dict]:
+    """Where the engine is to find the foam on the line, from a model: by
+    its look in the taught box, kept from the cap's tip; for a part taught
+    before that was kept, in the box where it was drawn; and for one taught
+    without a box, from its distances from the cap's tip."""
+    foam = {}
+    if model.get("foam_offsets_px"):
+        foam["offsets"] = model["foam_offsets_px"]
+    if model.get("foam_box_from_tip_px"):
+        foam["box_from_tip"] = model["foam_box_from_tip_px"]
+        foam["look"] = model.get("foam_look")
+    elif model.get("foam_box"):
+        foam["box"] = model["foam_box"]
+    return foam or None
 
 
 def _write_json(path: str, data: dict):
