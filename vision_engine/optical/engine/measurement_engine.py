@@ -182,12 +182,23 @@ class MeasurementEngine:
         if match is not None:
             s_tip, s_tail = axis.project(match.tip)[0], axis.project(match.tail)[0]
         hint = self._foam_hint(axis, s_tip)
-        foam = analyse_foam(prof, cfg, s_tail, hint)
-        w_base = foam.conduit_half_width
-        res.marker_half_px = float(max(15.0, 4.0 * w_base))
-        res.details.update(conduit_half_width_px=w_base, profiles=prof, foam_score=foam.score,
-                           foam_threshold=foam.threshold)
         box = None if match is None else self._foam_box(axis, s_tip)
+        # With a foam box, the conduit as measured between the cap's tail and
+        # the box, where it is plainly conduit. The width search takes the
+        # width it finds the foam by for the conduit's, and what lies behind
+        # the cable can make that the foam's: a cap would then seem no
+        # thicker than the conduit. Nor is the width search needed then, the
+        # foam being found by its look (and it is most of the time taken).
+        between = None if box is None else self._conduit_between(prof, s_tail, box[0])
+        if between is not None:
+            foam, w_base = None, between
+        else:
+            foam = analyse_foam(prof, cfg, s_tail, hint)
+            w_base = foam.conduit_half_width
+        res.marker_half_px = float(max(15.0, 4.0 * w_base))
+        res.details.update(conduit_half_width_px=w_base, profiles=prof)
+        if foam is not None:
+            res.details.update(foam_score=foam.score, foam_threshold=foam.threshold)
         # Where a foam box was taught, the foam is found by how it looks
         # there (see foam_in_box), not by its width: what lies behind the
         # cable can make it look as thick as the foam well past the foam's
@@ -201,7 +212,7 @@ class MeasurementEngine:
             res.details.update(foam_method="look", foam_box_from_tip=[
                 round(box[0] - s_tip, 1), round(box[1] - s_tip, 1), round(box[2], 1), round(box[3], 1)],
                 foam_look={"look": taught.look, "half": round(taught.width, 1)})
-        if not foam.candidates and taught is None:
+        if taught is None and not foam.candidates:
             raise DetectionError("Foam section not found completely inside the region of interest. "
                                  "Check the ROI, lighting and the foam detection settings.")
         cap = cand = None
@@ -294,6 +305,23 @@ class MeasurementEngine:
         if offsets and s_tip is not None:
             return s_tip + float(offsets[0]), s_tip + float(offsets[1])
         return None
+
+    @staticmethod
+    def _conduit_between(prof, s_from: float, s_to: float) -> float | None:
+        """The conduit's half-width between ``s_from`` and ``s_to``: the
+        commonest of the widths measured there, or None if too few are."""
+        a, b = max(0, int(np.ceil(s_from))), min(prof.length, int(np.floor(s_to)))
+        if b - a < 10:
+            return None
+        hw = prof.half_width[a:b][prof.valid[a:b] & ~np.isnan(prof.half_width[a:b])]
+        if len(hw) < max(10, 0.3 * (b - a)):
+            return None
+        # The commonest, to the half pixel: a fitting or a shadow along the
+        # way measures thicker for a stretch
+        bins = np.round(hw * 2) / 2
+        values, counts = np.unique(bins, return_counts=True)
+        mode = float(values[np.argmax(counts)])
+        return float(np.median(hw[np.abs(hw - mode) <= max(1.0, 0.15 * mode)]))
 
     def _foam_box(self, axis: Axis, s_tip: float | None) -> tuple[float, float, float, float] | None:
         """The taught foam box along the straight ``axis`` (first s, last s,

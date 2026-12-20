@@ -697,7 +697,9 @@ def foam_in_box(p: AxialProfiles, box: tuple[float, float, float, float], w_base
         # look the same all along, or hardly more like itself than like the
         # rest of the cable, isn't all foam, and its look not the foam's
         return None
-    plain_runs = [(s0, e0) for s0, e0 in runs(plainly_not) if e0 - s0 >= 3]
+    # (stretches at least the foam's half-thickness long: the foam's own
+    # darker end can pass for a few columns)
+    plain_runs = [(s0, e0) for s0, e0 in runs(plainly_not) if e0 - s0 >= max(3, reach)]
     mid = (a + b) // 2
     before = [r for r in plain_runs if r[1] <= mid]
     after = [r for r in plain_runs if r[0] > mid]

@@ -2,9 +2,12 @@
 
 The operator cuts the cap out of one image once, tightly, starting exactly at
 its tip. Each inspection searches the region of interest for the best match
-to that reference, over small rotations (within the allowed tilt) and size
-changes, with normalised correlation. A coarse search on a reduced image is
-followed by a fine one around the best candidate at full resolution.
+to that reference, over rotations (the cable's allowed tilt, or the cap's own
+turn at its sleeve, ``cap_max_turn_deg``) and size changes, with normalised
+correlation. A coarse search on a reduced image is followed by a fine one
+around the best candidate at full resolution. The region is turned onto a
+picture big enough to hold all of it, and the outline of a turned cap is
+taken along the cap (see edge_tensor), as the taught cap's is.
 
 Caps come in any colour, and the same part type may be made with differently
 coloured caps, so the match does not compare colours or grey levels: a pink
@@ -164,6 +167,40 @@ def outline_map(img: np.ndarray, noise: float, angle_deg: float = 0.0) -> np.nda
     return cv2.GaussianBlur(out, (0, 0), OUTLINE_BLUR)
 
 
+def edge_tensor(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Which way the colour edges of ``img`` run, at each pixel: the sums over
+    the L*a*b* channels of d/dx squared, d/dx d/dy, and d/dy squared. The
+    strength of the edges across any direction follows from these, so the
+    outline of a turned cap is had without turning the picture first."""
+    bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img
+    lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (0, 0), 1.0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    jxx = np.zeros(lab.shape[:2], np.float32)
+    jxy = np.zeros_like(jxx)
+    jyy = np.zeros_like(jxx)
+    for c in range(3):
+        gx = cv2.Sobel(lab[..., c], cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(lab[..., c], cv2.CV_32F, 0, 1, ksize=3)
+        jxx += gx * gx
+        jxy += gx * gy
+        jyy += gy * gy
+    return jxx, jxy, jyy
+
+
+def outline_along(tensor, noise: float, angle_deg: float) -> np.ndarray:
+    """As outline_map, for a cable running at ``angle_deg``, from the
+    picture's edge_tensor: change along the cable (edges across it) and
+    change across it (edges along it). At the taught cap's own direction it
+    is outline_map's, near enough (the same where that is 0 or 90 deg)."""
+    jxx, jxy, jyy = tensor
+    a = np.deg2rad(angle_deg)
+    c, s = float(np.cos(a)), float(np.sin(a))
+    across = cv2.sqrt(cv2.max(jxx * (c * c) + jxy * (2 * c * s) + jyy * (s * s), 0.0))
+    along = cv2.sqrt(cv2.max(jxx * (s * s) - jxy * (2 * c * s) + jyy * (c * c), 0.0))
+    k = max(1.0, OUTLINE_NOISE_FACTOR * noise)
+    out = np.dstack([np.log1p(across / k), np.log1p(along / k)])
+    return cv2.GaussianBlur(out, (0, 0), OUTLINE_BLUR)
+
+
 # A plain cylinder correlates almost as well with a slightly shorter copy of
 # itself, which would move the estimated tip; with a fixed camera the cap's
 # size hardly changes, so departures from the taught size must earn their keep.
@@ -181,9 +218,20 @@ class CapMatch:
 
 
 def _rotate(img: np.ndarray, angle: float, centre) -> tuple[np.ndarray, np.ndarray]:
+    """``img`` turned by ``angle`` about ``centre``, onto a picture big enough
+    to hold all of it, and the transform from that picture back to ``img``.
+
+    The inspection area is long and low: turned onto a picture of its own
+    size, a cap far from its middle would be turned out of it by a few
+    degrees (480 px from the middle, 50 px up or down at 6 deg)."""
+    h, w = img.shape[:2]
     M = cv2.getRotationMatrix2D((float(centre[0]), float(centre[1])), angle, 1.0)
-    out = cv2.warpAffine(img, M, (img.shape[1], img.shape[0]), flags=cv2.INTER_LINEAR,
-                         borderMode=cv2.BORDER_REPLICATE)
+    corners = np.array([[0, 0, 1], [w, 0, 1], [0, h, 1], [w, h, 1]], float) @ M.T
+    lo = np.floor(corners.min(axis=0))
+    hi = np.ceil(corners.max(axis=0))
+    M[:, 2] -= lo
+    size = (int(hi[0] - lo[0]), int(hi[1] - lo[1]))
+    out = cv2.warpAffine(img, M, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return out, cv2.invertAffineTransform(M)
 
 
@@ -250,6 +298,7 @@ class CapSearch:
         self._noise: float | None = None
         self._maps: dict = {}
         self._small: dict = {}
+        self._tensor = None
 
     @property
     def noise(self) -> float:
@@ -269,12 +318,35 @@ class CapSearch:
     def _rotated_small(self, kind: str, f: float, angle: float):
         key = (kind, round(f, 4), round(float(angle), 3))
         if key not in self._small:
-            crop = self._map(kind)
-            small = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else crop
-            c_small = np.array([crop.shape[1] / 2.0, crop.shape[0] / 2.0]) * f
-            rot, inv = _rotate(small, angle, c_small)
+            if kind == "grey":
+                crop = self._map(kind)
+                small = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else crop
+                c_small = np.array([crop.shape[1] / 2.0, crop.shape[0] / 2.0]) * f
+                rot, inv = _rotate(small, angle, c_small)
+            else:
+                # Edges across and along a turned cap told apart along the
+                # cap, not the cable: as the taught cap's are along it
+                out = self._outline_for_turn(angle)
+                small = cv2.resize(out, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else out
+                c_small = np.array([out.shape[1] / 2.0, out.shape[0] / 2.0]) * f
+                rot, inv = _rotate(small, angle, c_small)
             self._small[key] = (_split(rot), inv)
         return self._small[key]
+
+    @property
+    def tensor(self):
+        if self._tensor is None:
+            self._tensor = edge_tensor(self.raw)
+        return self._tensor
+
+    def _outline_for_turn(self, angle: float, win=None) -> np.ndarray:
+        """The region's outline (or that of its window ``win``, a pair of
+        slices) for a cap turned so that turning the picture by ``angle``
+        levels it as taught."""
+        t = self.tensor if win is None else tuple(m[win] for m in self.tensor)
+        # Turning the picture by +angle (cv2's sense, counter-clockwise as
+        # seen) levels a cap running at the taught direction plus angle
+        return outline_along(t, self.noise, self.cfg.expected_angle_deg + angle)
 
     def find(self, ref: CapReference) -> CapMatch:
         cfg = self.cfg
@@ -300,7 +372,8 @@ class CapSearch:
             raise DetectionError("The region of interest is smaller than the taught cap.")
 
         rng = float(np.clip(cfg.cap_scale_range, 0.0, 0.5))
-        tilt = float(cfg.max_tilt_deg)
+        # Turns searched: the cable's tilt, or the cap's own turn at its sleeve
+        tilt = max(float(cfg.max_tilt_deg), float(cfg.cap_max_turn_deg))
 
         # --- coarse: reduced image, 2 deg / ~10 % steps (the fine search
         # refines the size in 2.5 % steps within +-5 %)
@@ -332,8 +405,11 @@ class CapSearch:
         # Angle at the coarse size, then size at that angle (the two hardly
         # interact over these small steps), on the dominant channel; the
         # reported score uses all channels, at the result.
+        win_slices = (slice(wy0, wy1), slice(wx0, wx1))
+
         def fine(a2, sc2):
-            rot, inv = _rotate(win, a2, wc)
+            src = win if kind == "grey" else self._outline_for_turn(a2, win_slices)
+            rot, inv = _rotate(src, a2, wc)
             t2 = _resize(tmpl0, sc2)
             s2, l2 = _best(rot, t2, COARSE_WEIGHTS)
             return s2 - SIZE_PENALTY * abs(sc2 - 1), (a2, sc2, l2, t2, rot, inv)

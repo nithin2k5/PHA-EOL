@@ -107,6 +107,9 @@ class DetectionSettings:
     cap_library: list = field(default_factory=list)
     cap_match_min: float = 0.6  # minimum similarity (0..1) to accept a cap match
     cap_scale_range: float = 0.10  # +- relative size change searched (part height, zoom)
+    # +- turn of the cap searched, relative to how it was taught: the cap's end
+    # can bend at its sleeve, on top of the cable's own tilt
+    cap_max_turn_deg: float = 15.0
 
     def validate(self) -> list[str]:
         errors = []
