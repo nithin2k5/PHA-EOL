@@ -65,13 +65,14 @@ def load_camera_config(source: str) -> Tuple[int, int, int]:
     """(index, width, height) saved for a camera source such as "cam1".
 
     An index of -1 means no device has been chosen for that source yet. A
-    size saved larger than MAX_WIDTH x MAX_HEIGHT comes back fitted within it.
+    size saved larger than MAX_WIDTH x MAX_HEIGHT comes back fitted within it;
+    with none saved, it is MAX_WIDTH x MAX_HEIGHT, 1920x1080.
     """
     cfg = configparser.ConfigParser()
     if os.path.exists(_CAM_CFG_PATH):
         cfg.read(_CAM_CFG_PATH)
-    width, height = fit_size(cfg.getint("CAMERA", f"{source}_width", fallback=640),
-                             cfg.getint("CAMERA", f"{source}_height", fallback=480))
+    width, height = fit_size(cfg.getint("CAMERA", f"{source}_width", fallback=MAX_WIDTH),
+                             cfg.getint("CAMERA", f"{source}_height", fallback=MAX_HEIGHT))
     return cfg.getint("CAMERA", f"{source}_index", fallback=-1), width, height
 
 
@@ -148,3 +149,27 @@ def picture_controls_for(index: int) -> dict:
         if load_camera_config(source)[0] == index:
             return load_picture_controls(source)
     return {}
+
+
+# ── Zoomed picture ──────────────────────────────────────────────────────────
+# Zoomed in on a picture to draw ROIs, each camera pixel shows as a square
+# unless smoothed. Only the picture on screen changes: the checks read the
+# frame as the camera gave it.
+
+def load_view_smooth() -> bool:
+    """Whether zoomed pictures are drawn smoothed; True unless turned off."""
+    cfg = configparser.ConfigParser()
+    if os.path.exists(_CAM_CFG_PATH):
+        cfg.read(_CAM_CFG_PATH)
+    return cfg.getboolean("VIEW", "smooth", fallback=True)
+
+
+def save_view_smooth(smooth: bool):
+    cfg = configparser.ConfigParser()
+    if os.path.exists(_CAM_CFG_PATH):
+        cfg.read(_CAM_CFG_PATH)
+    if not cfg.has_section("VIEW"):
+        cfg.add_section("VIEW")
+    cfg.set("VIEW", "smooth", "yes" if smooth else "no")
+    with open(_CAM_CFG_PATH, "w") as f:
+        cfg.write(f)

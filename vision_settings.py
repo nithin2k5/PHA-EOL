@@ -428,6 +428,18 @@ def _threshold_caption(value: float) -> tuple:
 # ROI marker
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def smooth_check(parent, view):
+    """A "Smooth" box for a zoom bar: zoomed in, `view` draws the picture
+    smoothed rather than each camera pixel as a square."""
+    var = tk.BooleanVar(value=RoiView.smooth())
+    return ctk.CTkCheckBox(parent, text="Smooth", variable=var,
+                           command=lambda: view.set_smooth(var.get()),
+                           bg_color=BG, fg_color=ui.NAVY, hover_color=ui.ACCENT_ACTIVE,
+                           border_color=ui.BORDER_STRONG, text_color=TXT,
+                           checkbox_width=18, checkbox_height=18, corner_radius=4,
+                           width=60, font=(FONT, 10))
+
+
 class RoiView(tk.Canvas):
     """Image view with a draggable, resizable region-of-interest marker.
 
@@ -463,6 +475,26 @@ class RoiView(tk.Canvas):
 
     MAX_ZOOM = 16.0
     ZOOM_STEP = 1.25
+
+    # Zoomed in, the picture smoothed rather than each camera pixel drawn as
+    # a square (see smooth_check()); one setting for every view, kept
+    _smooth = None
+
+    @classmethod
+    def smooth(cls) -> bool:
+        if cls._smooth is None:
+            from vision_engine.config import load_view_smooth
+            cls._smooth = load_view_smooth()
+        return cls._smooth
+
+    def set_smooth(self, smooth: bool):
+        from vision_engine.config import save_view_smooth
+        RoiView._smooth = bool(smooth)
+        try:
+            save_view_smooth(RoiView._smooth)
+        except OSError:
+            pass
+        self._redraw()
 
     def __init__(self, parent, on_change=None, editable=True, zoomable=False,
                  on_zoom=None, enhanced=False, **kw):
@@ -837,7 +869,7 @@ class RoiView(tk.Canvas):
             if self._shown is None:
                 self._shown = enhance(img)
             img = self._shown
-        key = (s, ox, oy, dw, dh, cw, ch, whole)
+        key = (s, ox, oy, dw, dh, cw, ch, RoiView.smooth(), whole)
         pic = self._pic
         fresh = pic is None or pic["img"] is not img or pic["key"] != key
         if fresh:
@@ -907,9 +939,14 @@ class RoiView(tk.Canvas):
                 return None
             w, h = max(1, round((x1 - x0) * s)), max(1, round((y1 - y0) * s))
             at = (ox + x0 * s, oy + y0 * s)
-            # Close in, show the real pixels rather than a blur, so a stripe's
-            # edge is where the camera saw it
-            resample = Image.Resampling.NEAREST if s >= 2 else Image.Resampling.BILINEAR
+            # Close in, the real pixels as squares show a stripe's edge where
+            # the camera saw it, but look pixelated: smoothed unless turned off
+            if s < 2:
+                resample = Image.Resampling.BILINEAR
+            elif key[-2]:
+                resample = Image.Resampling.BICUBIC
+            else:
+                resample = Image.Resampling.NEAREST
         patch = img[y0:y1, x0:x1]
         if w < patch.shape[1] and h < patch.shape[0]:
             # Drawn smaller than it is: shrink it first, so the colours are
@@ -3875,6 +3912,7 @@ def _open_stripe_teach(parent, check, part_number=None):
     btn_zoom_in.pack(side="left")
     btn_zoom_fit = _btn(zoom_bar, "Fit", BTN_NEUTRAL, pady=2, command=lambda: view.zoom_fit())
     btn_zoom_fit.pack(side="left", padx=(8, 0))
+    smooth_check(zoom_bar, view).pack(side="left", padx=(12, 0))
     frame_lbl = tk.Label(zoom_bar, text="", bg=BG, fg=TXT_DIM, font=(MONO, 11))
     frame_lbl.pack(side="right")
 
@@ -5014,6 +5052,7 @@ def _zoomable_view(left, on_change):
     btn_in.pack(side="left")
     btn_fit = _btn(zoom_bar, "Fit", BTN_NEUTRAL, pady=2, command=lambda: view.zoom_fit())
     btn_fit.pack(side="left", padx=(8, 0))
+    smooth_check(zoom_bar, view).pack(side="left", padx=(12, 0))
     frame_lbl = tk.Label(zoom_bar, text="", bg=BG, fg=TXT_DIM, font=(MONO, 11))
     frame_lbl.pack(side="right")
 

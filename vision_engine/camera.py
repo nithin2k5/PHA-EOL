@@ -591,7 +591,7 @@ class CameraStream:
         return None, count
 
 
-def acquire(index: int, width: int = 640, height: int = 480) -> Optional[CameraStream]:
+def acquire(index: int, width: int = 1920, height: int = 1080) -> Optional[CameraStream]:
     """Reference-counted handle to the stream for `index`. Call release() when done."""
     if index < 0:
         return None
@@ -612,7 +612,7 @@ def is_live(index: int) -> bool:
         return index in _STREAMS
 
 
-def grab(index: int, width: int = 640, height: int = 480,
+def grab(index: int, width: int = 1920, height: int = 1080,
          timeout: float = 5.0) -> Optional[np.ndarray]:
     """One frame from `index`, reusing a live stream if one is already open."""
     stream = acquire(index, width, height)
