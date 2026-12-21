@@ -151,6 +151,37 @@ def picture_controls_for(index: int) -> dict:
     return {}
 
 
+# ── Sizes each device gives ─────────────────────────────────────────────────
+# Finding them means opening the device, which the camera set up can't be
+# while its preview runs, so a scan's are kept for the Configure window.
+
+def save_device_sizes(index: int, sizes):
+    """Keep the frame sizes [(w, h)] a scan found device `index` gives."""
+    cfg = configparser.ConfigParser()
+    if os.path.exists(_CAM_CFG_PATH):
+        cfg.read(_CAM_CFG_PATH)
+    if not cfg.has_section("SIZES"):
+        cfg.add_section("SIZES")
+    cfg.set("SIZES", f"camera_{int(index)}", ",".join("%dx%d" % tuple(s) for s in sizes))
+    with open(_CAM_CFG_PATH, "w") as f:
+        cfg.write(f)
+
+
+def load_device_sizes(index: int) -> list:
+    """The frame sizes [(w, h)] last found for device `index`, [] if none."""
+    cfg = configparser.ConfigParser()
+    if os.path.exists(_CAM_CFG_PATH):
+        cfg.read(_CAM_CFG_PATH)
+    sizes = []
+    for part in cfg.get("SIZES", f"camera_{int(index)}", fallback="").split(","):
+        try:
+            w, h = (int(v) for v in part.split("x"))
+        except ValueError:
+            continue
+        sizes.append(fit_size(w, h))
+    return sorted(set(sizes), key=lambda s: s[0] * s[1])
+
+
 # ── Zoomed picture ──────────────────────────────────────────────────────────
 # Zoomed in on a picture to draw ROIs, each camera pixel shows as a square
 # unless smoothed. Only the picture on screen changes: the checks read the

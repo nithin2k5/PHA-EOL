@@ -115,6 +115,11 @@ def _probe_cameras(max_index: int = 6, skip: int = -1):
         if cam:
             cam["width"], cam["height"] = max(cam["sizes"], key=lambda s: s[0] * s[1])
             found.append(cam)
+            try:
+                from vision_engine.config import save_device_sizes
+                save_device_sizes(i, cam["sizes"])
+            except OSError:
+                pass
     _write_scan_log(log)
     return found
 
@@ -3666,8 +3671,14 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         """
         saved = []
         if keep_saved:
+            from vision_engine.config import load_device_sizes
             size = (cam["width"], cam["height"])
-            saved = [{"index": cam["index"], "sizes": [size], "width": size[0],
+            # Its sizes from the last scan: it can't be scanned while its
+            # preview runs
+            sizes = load_device_sizes(cam["index"])
+            if size not in sizes:
+                sizes = sorted(sizes + [size], key=lambda s: s[0] * s[1])
+            saved = [{"index": cam["index"], "sizes": sizes, "width": size[0],
                       "height": size[1], "saved": True}]
             found["cams"] = saved
             cmb_dev.config(values=[DISABLED, _cam_label(saved[0])], state="disabled")
@@ -3708,8 +3719,12 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
                     status.config(text="Nothing responded on indexes 0–5. What was tried "
                                        "is in logs/camera_scan.log.", fg=NG_RED)
                 if keep_saved:
-                    status.config(text="%d camera(s) detected. Re-scan to list every size "
-                                       "the camera set up offers." % len(cams), fg=TXT_DIM)
+                    status.config(
+                        text="%d camera(s) detected." % len(cams)
+                        + ("" if len(saved[0]["sizes"]) > 1 else
+                           " Only the saved size is listed for camera %d: press "
+                           "Re-scan to find every size it offers." % cam["index"]),
+                        fg=TXT_DIM if len(saved[0]["sizes"]) > 1 else WARN)
                     # The camera set up is still the one picked, and showing
                     return
                 _on_device_pick()
