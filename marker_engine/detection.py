@@ -705,11 +705,22 @@ def _measure_band(m: Measurement, s_lab, s_bgr, top, bot, x0, x1, inv_m, roi, cf
         return
     m.body_lab, _ = robust_lab(body_px)
     m.body_sample = body_px[:: max(1, len(body_px) // 3000)]
-    # uniformity along the cable (mixed/obstructed cable)
+    # uniformity along the cable (mixed/obstructed cable), on the cable right
+    # beside the stripes: further along, a part's stripes can sit by a white
+    # connector or sleeve on one side and plain black cable on the other,
+    # which is no fault of the cable (dE 42 on a good part)
+    if m.stripes:
+        a = min(st.start for st in m.stripes)
+        b = max(st.end for st in m.stripes)
+    else:
+        a, b = x0, x1
+    side = max(int(round(2 * width)), 16)
     left_mask = body_mask.copy()
-    left_mask[:, x0:] = False
+    left_mask[:, a:] = False
+    left_mask[:, :max(0, a - side)] = False
     right_mask = body_mask.copy()
-    right_mask[:, :x1] = False
+    right_mask[:, :b] = False
+    right_mask[:, b + side:] = False
     left, right = band_lab[left_mask], band_lab[right_mask]
     if len(left) > 50 and len(right) > 50:
         d = float(delta_e_2000(robust_lab(left)[0], robust_lab(right)[0]))
