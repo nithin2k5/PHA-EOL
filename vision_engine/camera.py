@@ -393,18 +393,36 @@ class CameraStream:
         if self._cap is None:
             return
         if find:
-            self._saturation_top = saturation_top(self._cap)
-            # Finding the top left saturation there: put back the one set,
-            # else the camera's own, unless another is about to be set
-            if self._saturation_top is not None and \
-                    (controls or {}).get("saturation") is None:
-                sat = self._set.get("saturation",
-                                    self._controls_at_open.get("saturation"))
-                if sat is not None:
+            # Finding the top leaves saturation there, so it must be put
+            # back: the one about to be set, else the one last set, else
+            # the camera's own where the backend reads it truly. Media
+            # Foundation reads back the camera's default, not what it has:
+            # putting that back changed the picture just by opening
+            # Configure. Wait for a saturation to be set instead.
+            sat = (controls or {}).get("saturation")
+            if sat is None:
+                sat = self._set.get("saturation", self._saturation_at_open())
+            if sat is None:
+                with self._controls_lock:
+                    self._find_range = True
+            else:
+                self._saturation_top = saturation_top(self._cap)
+                if self._saturation_top is not None and \
+                        (controls or {}).get("saturation") is None:
                     controls = {**(controls or {}), "saturation": sat}
         if controls is not None:
             self._set.update(apply_controls(self._cap, controls))
             self._controls_seen = read_controls(self._cap)
+
+    def _saturation_at_open(self):
+        """The saturation the camera had at open, None where the backend
+        can't tell: Media Foundation reads back the camera's default."""
+        try:
+            if self._cap.getBackendName() == "MSMF":
+                return None
+        except cv2.error:
+            return None
+        return self._controls_at_open.get("saturation")
 
     # ── picture controls ────────────────────────────────────────────────────
 
@@ -420,7 +438,8 @@ class CameraStream:
 
     def find_saturation_range(self):
         """Find the top of the camera's saturation range, between frames;
-        saturation_range() gives it once found."""
+        saturation_range() gives it once found. Where the saturation the
+        camera has is unknown (see _apply_pending), not until one is set."""
         with self._controls_lock:
             self._find_range = True
 
