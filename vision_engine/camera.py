@@ -72,7 +72,14 @@ def fit_frame(frame: np.ndarray) -> np.ndarray:
 # Frame sizes a camera may offer, none past fit_size(); probe() finds which
 # it really delivers
 SIZES = [(320, 240), (640, 480), (800, 600), (1024, 768), (1280, 720), (1280, 960),
-         (1920, 1080)]
+         (1600, 1200), (1920, 1080), (2560, 1440), (3840, 2160)]
+
+# Frames larger than full HD are asked for at this rate. Every frame is
+# decoded on the processor, and on the line PC's two-core i3 camera 1's 4K
+# stream at its own 22 fps took 31% of the PC; at 15 fps it takes 12%
+# (tools/camera_load_test.py).
+_LARGE_FRAME = 1920 * 1080
+_LARGE_FRAME_FPS = 15
 
 
 # Reads tried for a device's first frame: a camera may give none for its
@@ -107,6 +114,8 @@ def _open(index: int, api: int, width: int = 0, height: int = 0):
         if width and height:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            if width * height > _LARGE_FRAME:
+                cap.set(cv2.CAP_PROP_FPS, _LARGE_FRAME_FPS)
         frame = _first_frame(cap)
     except cv2.error:
         frame = None
@@ -378,7 +387,10 @@ class CameraStream:
             ret, frame = self._cap.read()
             if ret and frame is not None:
                 frame = fit_frame(frame)
-                if self._denoise:
+                # Not past full HD: at about 20 ms a 1080p frame on a fast
+                # PC, a 4K one at 15 fps would be more than the line PC's
+                # i3 can keep up with
+                if self._denoise and frame.shape[0] * frame.shape[1] <= _LARGE_FRAME:
                     frame = self._smooth(frame)
                 # Shared with the live views uncopied (see peek()), so no
                 # one may draw on it; latest() gives a copy to change

@@ -193,6 +193,16 @@ TEACH_FRAMES = 5
 # disagrees (see _inspect_live), from the first frame
 LIVE_TIMEOUT_S = 6.0
 
+
+def time_scale(frame_size) -> float:
+    """How many times longer a check may take on frames of `frame_size`
+    (w, h) than on 1920x1080 ones: as many as it has times the pixels.
+    Judging stripes on the line PC takes about 2.5 s a 4K frame, so the
+    cycle's five frames could never come within its 4 s at 4K."""
+    from vision_engine.config import BASE_WIDTH, BASE_HEIGHT
+    w, h = frame_size
+    return max(1.0, (w * h) / float(BASE_WIDTH * BASE_HEIGHT))
+
 # The smallest ROIs the engine can work in (see marker_engine/detection.py):
 # the cable ROI's long and short sides, and the stripes ROI's sides
 MIN_CABLE_BOX = (20, 12)
@@ -1145,8 +1155,11 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
     camera fails or gives frames of the wrong size.
     """
     cycles = []
+    scale = time_scale(frame_size)
+    live_timeout = LIVE_TIMEOUT_S * scale
     for recipe in groups:
         cycle = InspectionCycle(recipe.cycle)
+        cycle.cfg["cycle_timeout_s"] *= scale
         cycle.set_recipe(recipe.name, recipe.version)
         cycles.append(cycle)
     done = [None] * len(groups)
@@ -1189,7 +1202,7 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
                 steady = res.frames_used >= cycle.cfg["frames_required"]
                 result = (res, shown, fed[i][-res.frames_used:] if steady else [])
                 if steady and len(set(res.frame_statuses)) > 1 \
-                        and now - started < LIVE_TIMEOUT_S:
+                        and now - started < live_timeout:
                     mixed[i] = result
                     print(f"[STRIPES] {part_number} G{i + 1}: frames disagree "
                           f"({', '.join(res.frame_statuses)}), taking a fresh set")
@@ -1199,7 +1212,7 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Rec
                     done[i] = mixed[i]
                 else:
                     done[i] = result
-            elif mixed[i] is not None and now - started >= LIVE_TIMEOUT_S:
+            elif mixed[i] is not None and now - started >= live_timeout:
                 done[i] = mixed[i]
         if all(d is not None for d in done):
             break

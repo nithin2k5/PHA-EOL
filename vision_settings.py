@@ -3424,6 +3424,26 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
                            "re-teaching every part.",
              bg=PANEL, fg=TXT_FAINT, font=(FONT, 10), wraplength=215,
              justify="left", anchor="w").pack(fill="x")
+    # Past full HD the line PC's i3 slows down (see vision_engine/config.py)
+    res_warn = tk.Label(cb_body, text="", bg=PANEL, fg=WARN, font=(FONT, 10),
+                        wraplength=215, justify="left", anchor="w")
+    res_warn.pack(fill="x", pady=(4, 0))
+
+    def _warn_size(*_a):
+        from vision_engine.config import BASE_WIDTH, BASE_HEIGHT
+        try:
+            w, h = [int(v) for v in res_var.get().split("x")]
+        except ValueError:
+            w = h = 0
+        res_warn.config(text="" if w * h <= BASE_WIDTH * BASE_HEIGHT else
+                        "Larger than 1920x1080: the camera runs at 15 fps and "
+                        "each frame takes the line PC longer to judge, so a "
+                        "stripe check can take several times as long. Noise "
+                        "reduction is off at this size. Try a part on the "
+                        "line before relying on it.")
+
+    res_var.trace_add("write", _warn_size)
+    _warn_size()
 
     btn_rescan = _btn(cb_body, "Re-scan", BTN_NEUTRAL, pady=5, icon="refresh")
     btn_rescan.pack(fill="x", pady=(10, 0))
@@ -3606,7 +3626,7 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
     def _fit_sizes():
         """Offer the chosen camera's own sizes. The camera already set up
         keeps its size, as its parts were taught at it; another starts at
-        its largest, for the sharpest picture."""
+        1920x1080 where it offers it, else at its largest up to that."""
         idx = _selected_index()
         c = next((c for c in found["cams"] if c["index"] == idx), None)
         if c is None:
@@ -3617,7 +3637,10 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         if idx == cam["index"] and cam["enabled"] and saved in sizes:
             res_var.set(saved)
         else:
-            res_var.set("%dx%d" % (c["width"], c["height"]))
+            from vision_engine.config import BASE_WIDTH, BASE_HEIGHT
+            base = [sz for sz in c["sizes"] if sz[0] * sz[1] <= BASE_WIDTH * BASE_HEIGHT]
+            area = lambda sz: sz[0] * sz[1]
+            res_var.set("%dx%d" % (max(base, key=area) if base else min(c["sizes"], key=area)))
 
     def _on_device_pick(*_a):
         _fit_sizes()

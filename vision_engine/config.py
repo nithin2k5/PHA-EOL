@@ -17,12 +17,16 @@ _CAM_CFG_PATH = os.path.join(ROOT_DIR, "camera_cfg.ini")
 
 DEFAULT_MATCH_THRESHOLD = 0.75
 
-# The largest frame the application works with. Camera 1's 4K frames were
-# too heavy for the line PC's two-core i3: decoding them took a third of
-# the PC, and judging stripes took about 2.5 s a frame, so the stripe check
-# could not get its five frames in time. At 1920x1080 a thin wire is still
-# about 12 px thick.
-MAX_WIDTH, MAX_HEIGHT = 1920, 1080
+# The largest frame the application works with, 4K. At 1920x1080 a thin
+# wire is only about 12 px thick, so a camera may be set larger, but 4K is
+# heavy for the line PC's two-core i3: decoding took a third of the PC at
+# the camera's own rate (so larger frames are asked for at 15 fps, see
+# camera.py) and judging stripes about 2.5 s a frame (so the stripe check
+# allows more time, see stripe_check.time_scale()).
+MAX_WIDTH, MAX_HEIGHT = 3840, 2160
+
+# The size a camera starts at, and past which a size is heavy for the line PC
+BASE_WIDTH, BASE_HEIGHT = 1920, 1080
 
 
 def fit_size(width: int, height: int) -> Tuple[int, int]:
@@ -66,13 +70,13 @@ def load_camera_config(source: str) -> Tuple[int, int, int]:
 
     An index of -1 means no device has been chosen for that source yet. A
     size saved larger than MAX_WIDTH x MAX_HEIGHT comes back fitted within it;
-    with none saved, it is MAX_WIDTH x MAX_HEIGHT, 1920x1080.
+    with none saved, it is BASE_WIDTH x BASE_HEIGHT, 1920x1080.
     """
     cfg = configparser.ConfigParser()
     if os.path.exists(_CAM_CFG_PATH):
         cfg.read(_CAM_CFG_PATH)
-    width, height = fit_size(cfg.getint("CAMERA", f"{source}_width", fallback=MAX_WIDTH),
-                             cfg.getint("CAMERA", f"{source}_height", fallback=MAX_HEIGHT))
+    width, height = fit_size(cfg.getint("CAMERA", f"{source}_width", fallback=BASE_WIDTH),
+                             cfg.getint("CAMERA", f"{source}_height", fallback=BASE_HEIGHT))
     return cfg.getint("CAMERA", f"{source}_index", fallback=-1), width, height
 
 
