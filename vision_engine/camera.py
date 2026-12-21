@@ -44,6 +44,10 @@ _BACKENDS = (cv2.CAP_MSMF, cv2.CAP_DSHOW)
 # enough to draw quickly when the camera delivers 4K frames
 PREVIEW_MAX = (1280, 720)
 
+# A change in a pixel past what noise makes, in grey levels: the part moved
+# (see CameraStream._smooth)
+_MOVED_LEVEL = 25
+
 
 def _shrunk(frame: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
     """`frame` scaled down, keeping its shape, to fit max_w x max_h; the
@@ -141,6 +145,7 @@ def open_capture(index: int, width: int = 0, height: int = 0, log=None):
 
 # The camera properties behind each picture control (see config.py)
 _PROPS = {"saturation": cv2.CAP_PROP_SATURATION,
+          "sharpness": cv2.CAP_PROP_SHARPNESS,
           "exposure": cv2.CAP_PROP_EXPOSURE,
           "white_balance": cv2.CAP_PROP_WB_TEMPERATURE,
           "focus": cv2.CAP_PROP_FOCUS}
@@ -178,32 +183,38 @@ def set_within(cap, prop, value) -> Optional[int]:
     return _largest_accepted(cap, prop, int(value))
 
 
-# Past the top of any camera's saturation range
-_SATURATION_LIMIT = 1024
+# The controls set as a number within the camera's own range, which differs
+# from camera to camera, and none of them auto
+RANGED_CONTROLS = ("saturation", "sharpness")
+
+# Past the top of any camera's range for them
+_RANGE_LIMIT = 1024
 
 
-def saturation_top(cap) -> Optional[int]:
-    """The top of the camera's saturation range, found by trying values,
-    which leaves saturation there: set it again after. None if the camera
-    takes no saturation. Media Foundation reports no range, and cameras
-    differ: one takes 0-100, another 0-255."""
-    if _accepts(cap, cv2.CAP_PROP_SATURATION, _SATURATION_LIMIT):
-        return _SATURATION_LIMIT
-    return _largest_accepted(cap, cv2.CAP_PROP_SATURATION, _SATURATION_LIMIT)
+def control_top(cap, name: str) -> Optional[int]:
+    """The top of the camera's range for a RANGED_CONTROLS control, found by
+    trying values, which leaves the control there: set it again after. None
+    if the camera takes none. Media Foundation reports no range, and cameras
+    differ: one takes saturation 0-100, another 0-255."""
+    prop = _PROPS[name]
+    if _accepts(cap, prop, _RANGE_LIMIT):
+        return _RANGE_LIMIT
+    return _largest_accepted(cap, prop, _RANGE_LIMIT)
 
 
 def apply_controls(cap, controls: dict) -> dict:
     """Set picture controls on an open capture, best effort: cameras offer
     different ones. None leaves exposure, white balance and focus to the
-    camera's auto, and saturation as it is. A saturation past the top of the
-    camera's range is set at the top. Gives {"saturation": the value set}
-    when one was, as Media Foundation reads back the camera's default
-    rather than what it has."""
+    camera's auto, and saturation and sharpness as they are. A saturation or
+    sharpness past the top of the camera's range is set at the top. Gives
+    {name: the value set} for those set, as Media Foundation reads back the
+    camera's default rather than what it has."""
     done = {}
-    if "saturation" in controls and controls["saturation"] is not None:
-        sat = set_within(cap, cv2.CAP_PROP_SATURATION, round(controls["saturation"]))
-        if sat is not None:
-            done["saturation"] = sat
+    for name in RANGED_CONTROLS:
+        if controls.get(name) is not None:
+            value = set_within(cap, _PROPS[name], round(controls[name]))
+            if value is not None:
+                done[name] = value
     if "exposure" in controls:
         if controls["exposure"] is None:
             # DirectShow's convention, which Media Foundation reads as on/off
@@ -327,8 +338,10 @@ class CameraStream:
         self._controls_at_open = {}
         self._controls_seen = {}
         self._set = {}              # what apply_controls() set (see there)
-        self._find_range = False
-        self._saturation_top = None
+        self._find_range = set()    # RANGED_CONTROLS whose top to find
+        self._tops = {}             # their tops, once found
+        self._denoise = None        # frames averaged (see _smooth)
+        self._smoothed = None
 
     # ── lifecycle ───────────────────────────────────────────────────────────
 
@@ -346,9 +359,11 @@ class CameraStream:
             # Autofocus unless a fixed focus is saved: OpenCV leaves focus
             # where the last program put it, often out of focus, where the
             # Windows Camera app turns autofocus on
-            self._set = apply_controls(cap, {"focus": None,
-                                             **picture_controls_for(self.index)})
+            saved = picture_controls_for(self.index)
+            self._set = apply_controls(cap, {"focus": None, **saved})
             self._controls_seen = read_controls(cap)
+            n = saved.get("noise_reduction")
+            self._denoise = int(n) if n is not None and n > 1 else None
         else:
             self._running = False
         self._opened.set()
@@ -363,6 +378,8 @@ class CameraStream:
             ret, frame = self._cap.read()
             if ret and frame is not None:
                 frame = fit_frame(frame)
+                if self._denoise:
+                    frame = self._smooth(frame)
                 # Shared with the live views uncopied (see peek()), so no
                 # one may draw on it; latest() gives a copy to change
                 frame.flags.writeable = False
@@ -389,40 +406,68 @@ class CameraStream:
     def _apply_pending(self):
         with self._controls_lock:
             controls, self._pending = self._pending, None
-            find, self._find_range = self._find_range, False
+            find, self._find_range = self._find_range, set()
         if self._cap is None:
             return
-        if find:
-            # Finding the top leaves saturation there, so it must be put
-            # back: the one about to be set, else the one last set, else
+        for name in find:
+            # Finding the top leaves the control there, so it must be put
+            # back: the value about to be set, else the one last set, else
             # the camera's own where the backend reads it truly. Media
             # Foundation reads back the camera's default, not what it has:
             # putting that back changed the picture just by opening
-            # Configure. Wait for a saturation to be set instead.
-            sat = (controls or {}).get("saturation")
-            if sat is None:
-                sat = self._set.get("saturation", self._saturation_at_open())
-            if sat is None:
+            # Configure. Wait for a value to be set instead.
+            value = (controls or {}).get(name)
+            if value is None:
+                value = self._set.get(name, self._at_open(name))
+            if value is None:
                 with self._controls_lock:
-                    self._find_range = True
-            else:
-                self._saturation_top = saturation_top(self._cap)
-                if self._saturation_top is not None and \
-                        (controls or {}).get("saturation") is None:
-                    controls = {**(controls or {}), "saturation": sat}
+                    self._find_range.add(name)
+                continue
+            self._tops[name] = control_top(self._cap, name)
+            if self._tops[name] is not None and (controls or {}).get(name) is None:
+                controls = {**(controls or {}), name: value}
+        if controls is not None and "noise_reduction" in controls:
+            n = controls["noise_reduction"]
+            n = int(n) if n is not None and n > 1 else None
+            if n != self._denoise:
+                self._denoise, self._smoothed = n, None
         if controls is not None:
             self._set.update(apply_controls(self._cap, controls))
             self._controls_seen = read_controls(self._cap)
 
-    def _saturation_at_open(self):
-        """The saturation the camera had at open, None where the backend
-        can't tell: Media Foundation reads back the camera's default."""
+    def _at_open(self, name: str):
+        """The value of a control the camera had at open, None where the
+        backend can't tell: Media Foundation reads back the camera's default."""
         try:
             if self._cap.getBackendName() == "MSMF":
                 return None
         except cv2.error:
             return None
-        return self._controls_at_open.get("saturation")
+        return self._controls_at_open.get(name)
+
+    def _smooth(self, frame):
+        """`frame` averaged with the ones before, against the grain a camera
+        gives in dim light: each new frame weighs 1/n, n the frames set by
+        noise_reduction, so the noise falls about as the square root of n
+        while the edges stay sharp, where a blur would soften the stripes.
+        A pixel that changes by more than noise does (a part put in or
+        taken out) takes the new frame at once, so nothing that moves
+        leaves a trail."""
+        # Kept as float: in whole grey levels a weight of 1/8 can't follow
+        # a change under 4 levels, so the picture stuck and then jumped
+        prev = self._smoothed
+        if prev is None or prev[0].shape != frame.shape:
+            self._smoothed = (frame.astype(np.float32), frame)
+            return frame
+        acc, shown = prev
+        moved = cv2.cvtColor(cv2.absdiff(frame, shown), cv2.COLOR_BGR2GRAY)
+        _, moved = cv2.threshold(moved, _MOVED_LEVEL, 255, cv2.THRESH_BINARY)
+        cv2.accumulateWeighted(frame, acc, 1.0 / self._denoise,
+                               mask=cv2.bitwise_not(moved))
+        cv2.accumulateWeighted(frame, acc, 1.0, mask=moved)
+        out = cv2.convertScaleAbs(acc)
+        self._smoothed = (acc, out)
+        return out
 
     # ── picture controls ────────────────────────────────────────────────────
 
@@ -436,17 +481,17 @@ class CameraStream:
         saturation as last set, which Media Foundation doesn't report."""
         return {**self._controls_seen, **self._set}
 
-    def find_saturation_range(self):
-        """Find the top of the camera's saturation range, between frames;
-        saturation_range() gives it once found. Where the saturation the
-        camera has is unknown (see _apply_pending), not until one is set."""
+    def find_range(self, name: str):
+        """Find the top of the camera's range for a RANGED_CONTROLS control,
+        between frames; control_range() gives it once found. Where the value
+        the camera has is unknown (see _apply_pending), not until one is set."""
         with self._controls_lock:
-            self._find_range = True
+            self._find_range.add(name)
 
-    def saturation_range(self) -> Optional[Tuple[int, int]]:
-        """(0, top) of the camera's saturation, once found; None until then
-        or if the camera takes none."""
-        top = self._saturation_top
+    def control_range(self, name: str) -> Optional[Tuple[int, int]]:
+        """(0, top) of the camera's range for a RANGED_CONTROLS control, once
+        found; None until then or if the camera takes none."""
+        top = self._tops.get(name)
         return None if top is None else (0, top)
 
     def controls_at_open(self) -> dict:

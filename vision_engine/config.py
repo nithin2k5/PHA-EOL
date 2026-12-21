@@ -94,13 +94,15 @@ def save_camera_config(source: str, index: int, width: int, height: int):
 
 
 # ── Picture controls ────────────────────────────────────────────────────────
-# The camera's own saturation, exposure, white balance and focus, set on the
-# device each time it is opened. Both cameras have them: either can check stripes,
+# The camera's own saturation, sharpness, exposure, white balance and focus,
+# set on the device each time it is opened, and the frames averaged against
+# noise (see camera.CameraStream._smooth). Both cameras have them: either can check stripes,
 # which are judged by colour, and a camera left on auto washes pale stripes
 # out and shifts their tint from one part to the next.
 
 TUNED_SOURCES = ("cam1", "cam2")
-PICTURE_CONTROLS = ("saturation", "exposure", "white_balance", "focus")
+PICTURE_CONTROLS = ("saturation", "sharpness", "exposure", "white_balance", "focus",
+                    "noise_reduction")
 _AUTO = "auto"
 
 
@@ -108,8 +110,8 @@ def load_picture_controls(source: str) -> dict:
     """The picture controls saved for a camera source, {} if none are.
 
     Each of PICTURE_CONTROLS is a number for the camera, or None: exposure,
-    white balance and focus left to the camera's auto, saturation as the
-    camera has it.
+    white balance and focus left to the camera's auto, saturation and
+    sharpness as the camera has them, noise_reduction off.
     """
     cfg = configparser.ConfigParser()
     if os.path.exists(_CAM_CFG_PATH):

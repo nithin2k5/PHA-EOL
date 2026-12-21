@@ -3394,9 +3394,15 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
     tuned = picture and source in TUNED_SOURCES
     saved_controls = load_picture_controls(source) if tuned else {}
     # "shown" once the sliders start from what the camera has; "kept" on Save
-    pic = {"touched": False, "shown": saved_controls.get("saturation") is not None,
-           "kept": False, "ranged": None}
+    pic = {"touched": False, "shown": False, "kept": False, "ranged": None}
     sat_var = tk.DoubleVar(value=saved_controls.get("saturation") or 128)
+    sharp_var = tk.DoubleVar(value=saved_controls.get("sharpness") or 50)
+    # Frames averaged against noise, from the slider's steps
+    nr_levels = (None, 2, 4, 8)
+    nr_names = ("Off", "Low", "Medium", "High")
+    nr_saved = saved_controls.get("noise_reduction")
+    nr_var = tk.DoubleVar(value=min(range(len(nr_levels)), key=lambda i: abs(
+        (nr_levels[i] or 1) - (nr_saved or 1))))
     exp_auto = tk.BooleanVar(value=saved_controls.get("exposure") is None)
     exp_var = tk.DoubleVar(value=saved_controls.get("exposure") or -6)
     wb_auto = tk.BooleanVar(value=saved_controls.get("white_balance") is None)
@@ -3407,6 +3413,8 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
 
     def _controls_now():
         return {"saturation": round(sat_var.get()) if pic["shown"] else None,
+                "sharpness": round(sharp_var.get()) if pic["shown"] else None,
+                "noise_reduction": nr_levels[round(nr_var.get())],
                 "exposure": None if exp_auto.get() else round(exp_var.get()),
                 "white_balance": None if wb_auto.get() else round(wb_var.get() / 100) * 100,
                 "focus": None if focus_auto.get() else round(focus_var.get())}
@@ -3414,6 +3422,8 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
     def _show_controls():
         c = _controls_now()
         pic_rows["saturation"][0].config(text="%d" % round(sat_var.get()))
+        pic_rows["sharpness"][0].config(text="%d" % round(sharp_var.get()))
+        pic_rows["noise_reduction"][0].config(text=nr_names[round(nr_var.get())])
         e = c["exposure"]
         pic_rows["exposure"][0].config(
             text="Auto" if e is None else ("1/%d s" % 2 ** -e if e < 0 else "%d s" % 2 ** e))
@@ -3431,20 +3441,24 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         if stream["s"] is not None:
             stream["s"].set_controls(_controls_now())
 
-    def _fit_saturation(s):
-        """Fit the saturation slider to the camera's range, once found: a
-        camera refuses a value past its top and keeps the one it had, so a
-        0-255 slider on a 0-100 camera did nothing past 100."""
+    ranged_vars = (("saturation", sat_var), ("sharpness", sharp_var))
+
+    def _fit_ranges(s):
+        """Fit the saturation and sharpness sliders to the camera's ranges,
+        once found: a camera refuses a value past its top and keeps the one
+        it had, so a 0-255 slider on a 0-100 camera did nothing past 100."""
         if pic["ranged"] is not s:
             pic["ranged"] = s
-            s.find_saturation_range()
+            for name, _var in ranged_vars:
+                s.find_range(name)
             return
-        rng = s.saturation_range()
-        if rng is None or float(pic_rows["saturation"][1].cget("to")) == rng[1]:
-            return
-        pic_rows["saturation"][1].config(from_=rng[0], to=rng[1])
-        sat_var.set(min(max(sat_var.get(), rng[0]), rng[1]))
-        _show_controls()
+        for name, var in ranged_vars:
+            rng = s.control_range(name)
+            if rng is None or float(pic_rows[name][1].cget("to")) == rng[1]:
+                continue
+            pic_rows[name][1].config(from_=rng[0], to=rng[1])
+            var.set(min(max(var.get(), rng[0]), rng[1]))
+            _show_controls()
 
     def _picture_from_camera(s):
         """Start the sliders from what the camera has, unless saved ones are."""
@@ -3452,8 +3466,9 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
         if pic["shown"] or pic["touched"] or not seen:
             return
         pic["shown"] = True
-        if seen.get("saturation") is not None:
-            sat_var.set(seen["saturation"])
+        for name, var in ranged_vars:
+            if saved_controls.get(name) is None and seen.get(name) is not None:
+                var.set(seen[name])
         if saved_controls.get("exposure") is None and -13 <= seen.get("exposure", 1) <= 0:
             exp_var.set(seen["exposure"])
         if saved_controls.get("white_balance") is None and \
@@ -3490,12 +3505,17 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
             pic_rows[name] = (value, scale)
 
         _slider("saturation", "Saturation", sat_var, 0, 255)
+        _slider("sharpness", "Sharpness", sharp_var, 0, 255)
+        _slider("noise_reduction", "Noise reduction", nr_var, 0, len(nr_levels) - 1)
         _slider("exposure", "Exposure", exp_var, -13, 0, exp_auto)
         _slider("white_balance", "White balance", wb_var, 2800, 6500, wb_auto)
         _slider("focus", "Focus", focus_var, 0, 255, focus_auto)
         _show_controls()
         tk.Label(pb, text="Raise saturation until the stripes look clearly coloured, "
-                          "not further. Fix exposure and white balance so the picture "
+                          "not further. Lower sharpness if edges have bright "
+                          "halos or the picture looks grainy; raise noise "
+                          "reduction if it still crawls with grain. Fix "
+                          "exposure and white balance so the picture "
                           "doesn't change from part to part. If the picture is "
                           "blurred, set focus by hand on a part in the fixture, "
                           "zoomed in on its edges. Changes show in the "
@@ -3518,11 +3538,15 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
             if pic["touched"] and not pic["kept"]:
                 s = stream["s"]
                 if s.index == cam["index"] and saved_controls:
-                    s.set_controls({"focus": None, **saved_controls})
+                    s.set_controls({"focus": None, "noise_reduction": None,
+                                    "sharpness": s.controls_at_open().get("sharpness"),
+                                    **saved_controls})
                 else:
-                    s.set_controls({"saturation": s.controls_at_open().get("saturation"),
+                    at_open = s.controls_at_open()
+                    s.set_controls({"saturation": at_open.get("saturation"),
+                                    "sharpness": at_open.get("sharpness"),
                                     "exposure": None, "white_balance": None,
-                                    "focus": None})
+                                    "focus": None, "noise_reduction": None})
             try:
                 stream["s"].release()
             except Exception:
@@ -3680,13 +3704,16 @@ def _open_camera_dialog(parent, source=None, title="Inspection Camera", picture=
                 preview.set_hint("%d x %d" % (frame.shape[1], frame.shape[0]))
                 if tuned:
                     _picture_from_camera(s)
-                    _fit_saturation(s)
+                    _fit_ranges(s)
                     # A camera may refuse or round a setting
                     seen = s.controls()
-                    rng = s.saturation_range()
+                    ranges = "".join(
+                        "; %s range %d-%d" % ((name,) + s.control_range(name))
+                        for name, _var in ranged_vars
+                        if s.control_range(name) is not None)
                     pic_seen.config(text="Camera reports: " + ", ".join(
                         "%s %g" % (name.replace("_", " "), v) for name, v in seen.items())
-                        + ("" if rng is None else "; saturation range %d-%d" % rng))
+                        + ranges)
             elif not s.is_alive():
                 preview.set_image(None)
                 preview.set_placeholder("Camera %d is not delivering frames."
