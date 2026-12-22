@@ -32,6 +32,7 @@ DEFAULT_CYCLE = {
 
 # Detection defaults (overridden per recipe under "detection").
 DEFAULT_DETECTION = {
+    "pixel_scale": 1.0,            # scale of smoothing and edge widths at higher resolutions
     "max_angle_deg": 12.0,         # search range for cable rotation
     "angle_centre_deg": None,      # taught cable angle the search is centred on; None = level
     "min_cable_width_frac": 0.15,  # cable width as fraction of ROI height, lower bound
@@ -39,8 +40,8 @@ DEFAULT_DETECTION = {
     "width_tolerance": 0.20,       # allowed deviation from taught cable width (fraction)
     "edge_snr_min": 3.0,           # edge peak strength / median gradient required for presence
     "edge_consistency_min": 0.6,   # fraction of slices that must agree on cable edges
-    "stripe_by_colour": False,     # stripes told from the body by colour only, not brightness
-                                   # (coloured stripes on a black/grey/white cable with reflections)
+    "stripe_by_colour": False,     # prefer chroma on a glossy neutral cable, also count
+                                   # high-contrast neutral bands spanning the cable
     "cable_path": None,            # [[x, centre y, angle, thickness], ...] along the cable ROI, taught
                                    # (kept for the stripe check; the engine itself doesn't use it)
     "cable_band": None,            # [centre y at the ROI's middle column, thickness] in ROI pixels:
@@ -64,7 +65,7 @@ DEFAULT_DETECTION = {
     "min_edge_strength": 3.0,      # minimum Lab gradient of cable edges (colour-independent)
     "glare_max": 0.10,             # fraction of region columns blinded by reflection tolerated
     "glare_v": 245,                # pixel value treated as saturated
-    "highlight_l": 25.0,           # band rows this much brighter (L*) than the median row are a reflection
+    "highlight_l": 25.0,           # minimum L* contrast of a narrow reflection against the body
                                    # along the cable, left out of stripe coverage like glare
     "highlight_max_px": 0,         # bright lines along the cable up to this thick are taken out when
                                    # finding its edges; 0 = off (keep below the narrowest cable)

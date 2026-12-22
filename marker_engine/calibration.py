@@ -70,7 +70,10 @@ class TeachSession:
 
     def add_auto(self, frame: np.ndarray, recipe) -> tuple[bool, str]:
         """Sample a good cable automatically using the detector."""
-        m = detect(frame, recipe, expected_width=None)
+        return self.add_measurement(detect(frame, recipe), recipe)
+
+    def add_measurement(self, m, recipe) -> tuple[bool, str]:
+        """Use a frame already measured while checking the teaching regions."""
         if not m.reliable:
             msg = "auto sample rejected: " + ("; ".join(m.issues) or m.presence)
             self.log.append(msg)

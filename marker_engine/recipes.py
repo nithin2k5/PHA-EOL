@@ -91,7 +91,9 @@ class Recipe:
         return cls(**{k: v for k, v in d.items() if k in known})
 
     def copy(self) -> "Recipe":
-        return Recipe.from_dict(copy.deepcopy(self.to_dict()))
+        # Keep independent settings without serialising and rebuilding all
+        # the defaults on every frame.
+        return copy.deepcopy(self)
 
 
 class RecipeStore:

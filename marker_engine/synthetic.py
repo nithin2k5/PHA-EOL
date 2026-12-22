@@ -68,7 +68,10 @@ def _background(spec: SceneSpec, rng: np.random.Generator) -> np.ndarray:
     base = np.linspace(95, 150, w, dtype=np.float32)[None, :].repeat(h, 0)
     base += np.linspace(-15, 15, h, dtype=np.float32)[:, None]
     brushed = cv2.GaussianBlur(rng.normal(0, 18, (h, w)).astype(np.float32), (61, 1), 0)
-    img = np.dstack([base + brushed + 4, base + brushed + 2, base + brushed])
+    # OpenCV 5 requires 8-bit input for putText. Convert to float after
+    # drawing when applying lighting and noise.
+    img = np.clip(np.dstack([base + brushed + 4, base + brushed + 2, base + brushed]),
+                  0, 255).astype(np.uint8)
     # metal fixture clamps with bright edges
     for x0 in (int(w * 0.12), int(w * 0.80)):
         cv2.rectangle(img, (x0, int(h * 0.28)), (x0 + 110, int(h * 0.72)), (165, 168, 170), -1)
@@ -84,7 +87,7 @@ def _background(spec: SceneSpec, rng: np.random.Generator) -> np.ndarray:
         cv2.line(img, (0, y1), (w, y1 - int(h * 0.05)), wire_cols[(i + 2) % 4], 12, cv2.LINE_AA)
     cv2.putText(img, "LOT 2417  STN 3", (int(w * 0.35), int(h * 0.2)),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.0, (30, 30, 30), 2, cv2.LINE_AA)
-    return img
+    return img.astype(np.float32)
 
 
 def _shading_profile(n: int) -> np.ndarray:
@@ -104,7 +107,7 @@ def render(spec: SceneSpec) -> Scene:
                      for i in range(spec.stripe_count)]
 
     if not spec.no_cable:
-        layer = np.zeros((cw, length, 3), np.float32)
+        layer = np.zeros((cw, length, 3), np.uint8)
         layer[:] = COLOURS_BGR[spec.body]
         stripe_cols = spec.stripe_colours or [spec.stripe] * spec.stripe_count
         all_centres = list(centres_local)
@@ -128,7 +131,7 @@ def render(spec: SceneSpec) -> Scene:
                             cw / 110.0, (150, 150, 150), 1, cv2.LINE_AA)
                 cv2.putText(layer, "UL 1007", (20, int(cw * 0.66)), cv2.FONT_HERSHEY_SIMPLEX,
                             cw / 110.0, (150, 150, 150), 1, cv2.LINE_AA)
-        layer *= _shading_profile(cw)[:, None, None]
+        layer = layer.astype(np.float32) * _shading_profile(cw)[:, None, None]
         # longitudinal specular highlight typical of a round cable
         hl_row = int(cw * 0.3)
         hl = np.exp(-((np.arange(cw) - hl_row) ** 2) / (2 * (cw * 0.05) ** 2)).astype(np.float32)

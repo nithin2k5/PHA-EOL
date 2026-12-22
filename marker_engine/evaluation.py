@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .colors import nearest_colour_name
+from .colors import rank_colours, ranked_colour_name
 from .detection import ABSENT, PRESENT, Measurement
 
 PASS = "PASS"
@@ -69,17 +69,15 @@ def _reference_list(recipe, presets):
     return list(refs.values())
 
 
-def _competitor(lab, expected_ref, refs) -> tuple[str, float] | None:
-    """A different named colour that fits the observation better than the expected one."""
-    d_exp = expected_ref.distance(lab)
-    best = None
-    for r in refs:
-        if r.name == expected_ref.name:
-            continue
-        d = r.distance(lab)
-        if d <= 1.0 and d < d_exp and (best is None or d < best[1]):
-            best = (r.name, d)
-    return best
+def _competitor(ranked, expected_ref, distance) -> tuple[str, float] | None:
+    """Reuse the colour scores from labelling instead of comparing every preset twice."""
+    if distance <= 1.0:
+        for name, score in ranked:
+            if score >= distance:
+                break
+            if name != expected_ref.name:
+                return name, score
+    return None
 
 
 def _lab_list(lab) -> list[float] | None:
@@ -99,12 +97,16 @@ def evaluate(m: Measurement, recipe, presets) -> Verdict:
     # observed values (filled even when the verdict is not PASS/FAIL)
     obs = {"stripe_count": len(m.stripes), "angle_deg": round(m.angle_deg, 2),
            "cable_width_px": round(m.cable_width_px, 1), "body_lab": _lab_list(m.body_lab)}
+    body_scores = rank_colours(m.body_lab, refs) if m.body_lab is not None else []
     if m.body_lab is not None:
-        obs["body_colour"] = nearest_colour_name(m.body_lab, refs)[0]
+        obs["body_colour"] = ranked_colour_name(body_scores)[0]
     stripes_obs = []
+    stripe_scores = []
     prev = None
     for st in m.stripes:
-        st.colour_name = nearest_colour_name(st.lab, refs)[0]
+        scores = rank_colours(st.lab, refs)
+        stripe_scores.append(scores)
+        st.colour_name = ranked_colour_name(scores)[0]
         d = {"index": st.index, "colour": st.colour_name, "lab": _lab_list(st.lab),
              "width_px": round(st.width_px, 1), "position_px": round(st.centre_px, 1),
              "coverage": round(st.coverage, 2)}
@@ -146,7 +148,7 @@ def evaluate(m: Measurement, recipe, presets) -> Verdict:
     else:
         d = body_ref.distance(m.body_lab)
         txt = f"observed {obs.get('body_colour', '?')} (score {d:.2f})"
-        comp = _competitor(m.body_lab, body_ref, refs) if d <= 1.0 else None
+        comp = _competitor(body_scores, body_ref, d)
         if comp:
             v.checks.append(("body colour", None, txt + f" - closer to {comp[0]}"))
             marg.append(f"body colour closer to {comp[0]} than to {recipe.body_colour}")
@@ -177,9 +179,9 @@ def evaluate(m: Measurement, recipe, presets) -> Verdict:
     if m.stripes and stripe_ref is None:
         marg.append(f"no colour reference for stripe colour '{recipe.stripe_colour}'")
     elif stripe_ref is not None:
-        for st in m.stripes:
+        for st, scores in zip(m.stripes, stripe_scores):
             d = stripe_ref.distance(st.lab)
-            comp = _competitor(st.lab, stripe_ref, refs) if d <= 1.0 else None
+            comp = _competitor(scores, stripe_ref, d)
             if comp:
                 st.colour_ok = None
                 marg.append(f"stripe {st.index} colour closer to {comp[0]} than to {recipe.stripe_colour}")

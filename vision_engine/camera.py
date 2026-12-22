@@ -582,12 +582,15 @@ class CameraStream:
         with self._frame_lock:
             return self._frame.copy() if self._frame is not None else None
 
-    def read_after(self, count: int, timeout: float = 2.0) -> Tuple[Optional[np.ndarray], int]:
+    def read_after(self, count: int, timeout: float = 2.0, *,
+                   copy: bool = True) -> Tuple[Optional[np.ndarray], int]:
         """The first frame read after the `count`-th, and its number.
 
         Gives (None, count) if none arrives in `timeout`. Number 0 asks for
         the next frame once the device has settled, as read() does, so a
-        caller can collect several fresh frames one after another.
+        caller can collect several fresh frames one after another. With
+        `copy=False` the frame is shared and read-only, like peek(). The
+        reader publishes a new array instead of overwriting this one.
         """
         if not self.wait_until_open(timeout):
             return None, count
@@ -596,7 +599,7 @@ class CameraStream:
             with self._frame_lock:
                 if self._frame is not None and self._frames_read > count \
                         and self._frames_read >= 30:
-                    return self._frame.copy(), self._frames_read
+                    return (self._frame.copy() if copy else self._frame), self._frames_read
             if not self._running:
                 break
             time.sleep(0.005)

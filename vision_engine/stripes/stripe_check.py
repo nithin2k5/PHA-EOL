@@ -38,12 +38,12 @@ Methodology:
     stripes are found are known. Where the cable's edges don't show, as
     with a black cable on a black background, the stripes, which go right
     round the cable, show where it is (see _band_from_stripes).
-  - Coloured stripes on a black, grey or white cable are told from it by
-    colour alone (the engine's stripe_by_colour): the reflections along a
-    glossy cable change its brightness a great deal but leave it colourless.
-  - Result: OK if every group passes. A group whose colours, count or cable
-    are wrong is NG; one the engine cannot judge reliably (blur, glare,
-    something over the cable, light unlike the teach) is an ERROR.
+  - Coloured stripes on a neutral cable are found mainly by colour. White
+    and grey bands also count when their contrast spans the cable, unlike
+    a reflection running along it.
+  - A live OK requires all groups to pass on the same steady frames.
+    Wrong colours or counts give NG. A picture that cannot be judged
+    reliably (blur, glare, occlusion, changed lighting) gives ERROR.
 
 Parts taught with the earlier stripe check are kept in the list, but are
 judged ERROR until they are re-taught.
@@ -51,8 +51,9 @@ judged ERROR until they are re-taught.
 import json
 import os
 import re
+import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional, Tuple
@@ -70,7 +71,7 @@ from marker_engine.detection import PRESENT
 from marker_engine.evaluation import INDETERMINATE
 
 from .. import camera, captures
-from ..config import ROOT_DIR, load_camera_config
+from ..config import BASE_HEIGHT, BASE_WIDTH, ROOT_DIR, load_camera_config
 
 _MODELS_ROOT = os.path.join(ROOT_DIR, "vision_models")
 
@@ -148,7 +149,7 @@ def _load_learnt(path: str) -> List[dict]:
     try:
         with open(path, "r") as f:
             return [d for d in json.load(f).get("colours", []) if _fits(d)]
-    except (OSError, ValueError):
+    except (OSError, AttributeError, KeyError, TypeError, IndexError, ValueError):
         return []
 
 
@@ -199,7 +200,6 @@ def time_scale(frame_size) -> float:
     (w, h) than on 1920x1080 ones: as many as it has times the pixels.
     Judging stripes on the line PC takes about 2.5 s a 4K frame, so the
     cycle's five frames could never come within its 4 s at 4K."""
-    from vision_engine.config import BASE_WIDTH, BASE_HEIGHT
     w, h = frame_size
     return max(1.0, (w * h) / float(BASE_WIDTH * BASE_HEIGHT))
 
@@ -304,6 +304,21 @@ class StripeResult:
 
 # ── Model storage ───────────────────────────────────────────────────────────
 
+def _save_json(path, data):
+    """Keep the previous recipe intact if a save is interrupted."""
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    out = tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False)
+    try:
+        with out:
+            json.dump(data, out, indent=4)
+            out.write("\n")
+        os.replace(out.name, path)
+    finally:
+        if os.path.exists(out.name):
+            os.remove(out.name)
+
+
 def needs_reteach(model: dict) -> bool:
     """True for a model taught with the earlier stripe check."""
     return model.get("engine") != ENGINE
@@ -363,14 +378,30 @@ class StripeCheck:
                 if ref and _fits(ref):
                     learnt[ref["name"]] = ref
                     self.presets.put(ColourReference.from_dict(ref))
-        os.makedirs(self.models_dir, exist_ok=True)
-        with open(self.learnt_file, "w") as f:
-            json.dump({"colours": list(learnt.values())}, f, indent=4)
-            f.write("\n")
+        _save_json(self.learnt_file, {"colours": list(learnt.values())})
 
     def _model_path(self, part_number: str) -> str:
+        # Older files replace punctuation with underscores. Keep using an
+        # existing file only for its owner, including on case-insensitive
+        # Windows. Escaped names cannot collide with these files or colours.json.
         safe = re.sub(r'[^A-Za-z0-9._-]', '_', part_number)
-        return os.path.join(self.models_dir, f"{safe}.json")
+        legacy = os.path.join(self.models_dir, f"{safe}.json")
+        escaped = os.path.join(self.models_dir, "@" + part_number.encode().hex() + ".json")
+        if os.path.exists(escaped) or safe.casefold() == "colours":
+            return escaped
+        if not os.path.exists(legacy):
+            return legacy if safe == part_number else escaped
+        try:
+            with open(legacy) as f:
+                data = json.load(f)
+            owner = data.get("part_number") if isinstance(data, dict) else None
+            if (isinstance(owner, str) and owner != part_number
+                    and re.sub(r'[^A-Za-z0-9._-]', '_', owner).casefold() == safe.casefold()):
+                return escaped
+        except (OSError, ValueError):
+            # Keep a damaged file visible to the test console as an error.
+            pass
+        return legacy
 
     def load_model(self, part_number: str) -> Optional[dict]:
         path = self._model_path(part_number)
@@ -381,16 +412,30 @@ class StripeCheck:
                 model = json.load(f)
         except (OSError, ValueError):
             return None
-        for group in model.get("groups", []):
+        if not isinstance(model, dict) or model.get("part_number") != part_number:
+            return None
+        if needs_reteach(model):
+            return model
+        if not isinstance(model.get("groups"), list):
+            return None
+        for group in model["groups"]:
+            if not isinstance(group, dict):
+                return None
             for key in ("body_colour", "stripe_colour"):
-                group[key] = _MERGED.get(group.get(key), group.get(key))
+                if not isinstance(group.get(key), str):
+                    return None
+                group[key] = _MERGED.get(group[key], group[key])
             for key in ("body_ref", "stripe_ref"):
-                if group.get(key):
-                    group[key]["name"] = _MERGED.get(group[key]["name"], group[key]["name"])
+                ref = group.get(key)
+                if not isinstance(ref, dict) or not isinstance(ref.get("name"), str):
+                    return None
+                ref["name"] = _MERGED.get(ref["name"], ref["name"])
         return model
 
     def has_model(self, part_number: str) -> bool:
-        return self.load_model(part_number) is not None
+        # A corrupt recipe still requires inspection. Otherwise the console
+        # would skip this part's stripe check and allow the PLC to start.
+        return os.path.isfile(self._model_path(part_number))
 
     def taught_parts(self) -> List[str]:
         """Part numbers with a stripe model, as stored in the files.
@@ -406,18 +451,16 @@ class StripeCheck:
                 continue
             try:
                 with open(os.path.join(self.models_dir, name), "r") as f:
-                    pno = json.load(f).get("part_number")
+                    data = json.load(f)
             except (OSError, ValueError):
                 continue
-            if pno:
+            pno = data.get("part_number") if isinstance(data, dict) else None
+            if isinstance(pno, str) and pno:
                 parts.append(pno)
         return parts
 
     def save_model(self, model: dict):
-        os.makedirs(self.models_dir, exist_ok=True)
-        with open(self._model_path(model["part_number"]), "w") as f:
-            json.dump(model, f, indent=4)
-            f.write("\n")
+        _save_json(self._model_path(model["part_number"]), model)
 
     def delete_model(self, part_number: str):
         path = self._model_path(part_number)
@@ -468,9 +511,9 @@ def for_camera(source: str) -> StripeCheck:
 
 def capture_frames(stream, n: int = TEACH_FRAMES) -> List[np.ndarray]:
     """`n` fresh frames one after another from an open camera stream."""
-    frames, count = [], 0
+    frames, count = [], stream.frames_read()
     for _ in range(n):
-        frame, count = stream.read_after(count, timeout=3.0)
+        frame, count = stream.read_after(count, timeout=3.0, copy=False)
         if frame is None:
             break
         frames.append(frame)
@@ -519,7 +562,9 @@ def _orient(frame: np.ndarray, recipe: Recipe) -> Tuple[np.ndarray, Recipe]:
     turned.inspection_region = _turn_rect(recipe.inspection_region, fh)
     if recipe.image_size:
         turned.image_size = (recipe.image_size[1], recipe.image_size[0])
-    return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE), turned
+    # A view keeps an upright cable at its original resolution without a
+    # full-frame rotation and allocation for each group on an i3.
+    return np.rot90(frame, -1), turned
 
 
 def _turn(frame: np.ndarray, recipe: Recipe) -> Tuple[np.ndarray, Recipe]:
@@ -528,6 +573,17 @@ def _turn(frame: np.ndarray, recipe: Recipe) -> Tuple[np.ndarray, Recipe]:
     _local)."""
     frame, turned = _orient(frame, recipe)
     return frame, _local(turned, frame.shape[1], frame.shape[0])
+
+
+def _edge_settings(recipe: Recipe, sh: int, height: int):
+    """Use the same limits for tracing and judging the cable."""
+    scale = recipe.detection["pixel_scale"]
+    low, high = CABLE_IN_STRIPES_ROI
+    recipe.detection.update(
+        min_cable_width_frac=min(low * sh, NARROWEST_CABLE_PX * scale) / height,
+        max_cable_width_frac=min(0.95, high * sh / height),
+        highlight_max_px=int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX * scale)),
+        one_edge_enough=True)
 
 
 def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
@@ -544,24 +600,16 @@ def _local(recipe: Recipe, frame_w: int, frame_h: int) -> Recipe:
     iw, ih = recipe.image_size or (frame_w, frame_h)
     ax, ay, aw, ah = recipe.roi
     sx, sy, sw, sh = recipe.inspection_region
-    reach = max(STRETCH_PX, min(2 * sw, MAX_STRETCH_PX))
+    scale = recipe.detection["pixel_scale"]
+    reach = round(max(STRETCH_PX * scale, min(2 * sw, MAX_STRETCH_PX * scale)))
     x0, x1 = max(ax, sx - reach), min(ax + aw, sx + sw + reach)
-    bench = max(BENCH_PX, sh // 2)
+    bench = max(round(BENCH_PX * scale), sh // 2)
     y0 = max(0, min(ay, sy - bench))
     y1 = min(ih, max(ay + ah, sy + sh + bench))
     local.roi = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
-    low, high = CABLE_IN_STRIPES_ROI
-    local.detection["min_cable_width_frac"] = min(low * sh, NARROWEST_CABLE_PX) / (y1 - y0)
-    local.detection["max_cable_width_frac"] = min(0.95, high * sh / (y1 - y0))
-    # Thinner than the narrowest cable looked for, so only a reflection
-    # along the cable is taken out when finding its outline
-    local.detection["highlight_max_px"] = int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX))
-    # Bounded by the stripes ROI, the cable can't be mistaken for an edge
-    # of the bench, so one edge seen is enough: a black cable over a dark
-    # slot in the bench shows only its edge against the light side there
-    local.detection["one_edge_enough"] = True
-    # Coloured stripes on a colourless cable are found by colour alone (see
-    # the engine's stripe_by_colour)
+    _edge_settings(local, sh, y1 - y0)
+    # Ignore brightness changes along a glossy cable while still counting
+    # distinct light or dark marks that run across it.
     local.detection["stripe_by_colour"] = (recipe.body_colour in _COLOURLESS
                                            and recipe.stripe_colour not in _COLOURLESS)
     path = local.detection.get("cable_path")
@@ -594,25 +642,23 @@ def _cable_path(frame: np.ndarray, recipe: Recipe, width: float) -> list:
     ax, ay, aw, ah = (int(v) for v in recipe.roi)
     sx, sy, sw, sh = (int(v) for v in recipe.inspection_region)
     ih = frame.shape[0]
-    bench = max(BENCH_PX, sh // 2)
+    scale = recipe.detection["pixel_scale"]
+    bench = max(round(BENCH_PX * scale), sh // 2)
     y0, y1 = max(0, min(ay, sy - bench)), min(ih, max(ay + ah, sy + sh + bench))
-    low, high = CABLE_IN_STRIPES_ROI
+    step = round(PATH_STEP_PX * scale)
     path = []
-    for x in range(ax + PATH_STEP_PX // 2, ax + aw, PATH_STEP_PX):
-        x0, x1 = max(ax, x - PATH_STEP_PX), min(ax + aw, x + PATH_STEP_PX)
-        if x1 - x0 < PATH_STEP_PX:
+    for x in range(ax + step // 2, ax + aw, step):
+        x0, x1 = max(ax, x - step), min(ax + aw, x + step)
+        if x1 - x0 < step:
             continue
         r = recipe.copy()
         r.roi = (x0, y0, x1 - x0, y1 - y0)
         r.inspection_region = (x - 10, y0, 20, y1 - y0)
         r.cable_width_px = None
-        r.detection.update(
-            min_cable_width_frac=min(low * sh, NARROWEST_CABLE_PX) / (y1 - y0),
-            max_cable_width_frac=min(0.95, high * sh / (y1 - y0)),
-            highlight_max_px=int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX)),
-            one_edge_enough=True, angle_centre_deg=None, max_angle_deg=12.0, cable_band=None)
+        _edge_settings(r, sh, y1 - y0)
+        r.detection.update(angle_centre_deg=None, max_angle_deg=12.0, cable_band=None)
         try:
-            m = detect(frame, r)
+            m = detect(frame, r, outline_only=True)
         except SetupError:
             continue
         if m.presence != PRESENT or m.cable_polygon is None:
@@ -624,11 +670,14 @@ def _cable_path(frame: np.ndarray, recipe: Recipe, width: float) -> list:
             continue
         path.append([int(x), round(float(top + bot) / 2, 1), round(float(m.angle_deg), 2),
                      round(float(bot - top), 1)])
-    # Each angle the median of it and its neighbours', as one reading can be
-    # half a degree or more out
+    # Smooth the angle and ignore isolated centre readings on the edge
+    # of a clamp or sleeve when following the wire through the fixture.
     angles = [p[2] for p in path]
+    centres = [p[1] for p in path]
     for i, p in enumerate(path):
         p[2] = float(np.median(angles[max(0, i - 1):i + 2]))
+        if 0 < i < len(path) - 1:
+            p[1] = float(np.median(centres[i - 1:i + 2]))
     return path
 
 
@@ -658,32 +707,68 @@ def _seen(m) -> str:
 
 def _recipe(name: str, frame: np.ndarray, group: dict) -> Recipe:
     fh, fw = frame.shape[:2]
+    # Scale physical distances on higher resolution cameras, while keeping
+    # every original pixel. A tight ROI on a thin wire limits the smoothing.
+    area, roi = _rect(group["area"]), _rect(group["roi"])
+    across = roi[2] if area[3] > area[2] else roi[3]
+    scale = max(1.0, min(max(fw, fh) / BASE_WIDTH, across / (3 * NARROWEST_CABLE_PX)))
     return Recipe(name, body_colour=group.get("body") or "black",
                   stripe_colour=group.get("colour") or "white",
                   stripe_count=int(group.get("count") or 1),
-                  roi=_rect(group["area"]), inspection_region=_rect(group["roi"]),
+                  roi=area, inspection_region=roi,
                   image_size=(fw, fh),
-                  detection={"min_cable_width_frac": MIN_CABLE_WIDTH})
+                  detection={"min_cable_width_frac": MIN_CABLE_WIDTH, "pixel_scale": scale})
 
 
-def _with_pitch(frame: np.ndarray, recipe: Recipe) -> Recipe:
-    """The recipe with its stripes' spacing set, as seen in `frame`.
+def _prepare_group(frame: np.ndarray, recipe: Recipe):
+    """Measure the first teach frame, setting pitch and safe margins in place.
 
-    Until a part is taught the engine has no spacing to keep the stripe group
-    by, so a mark well away from the stripes, such as where the cable meets a
-    connector, counts as one more. The closest two marks found give the
-    spacing; with it the engine leaves out what lies apart from the group, as
-    it does on the line.
+    Preview and Save use the same procedure. A mark cut by a boundary or a
+    doubtful reading must be corrected by the operator. If we can already
+    see the whole group, leave enough plain cable to measure the end bands.
     """
     turned_frame, turned = _turn(frame, recipe)
-    try:
+    m = detect(turned_frame, turned)
+    if recipe.detection["pixel_scale"] > 1 and (m.presence != PRESENT or not m.stripes):
+        # A loose box may be around a genuinely narrow wire even at 4K.
+        recipe.detection["pixel_scale"] = 1.0
+        turned_frame, turned = _turn(frame, recipe)
         m = detect(turned_frame, turned)
-    except SetupError:
-        return recipe
     if len(m.stripes) >= 2:
         gaps = np.diff(sorted(st.centre_px for st in m.stripes))
-        recipe.geometry["expected_spacing_px"] = round(float(gaps.min()), 1)
-    return recipe
+        pitch = round(float(gaps.min()), 1)
+        recipe.geometry["expected_spacing_px"] = pitch
+        # Only a remote mark can change the grouping once pitch is known.
+        if gaps.max() > 2.5 * pitch:
+            turned.geometry["expected_spacing_px"] = pitch
+            m = detect(turned_frame, turned)
+    if not m.reliable or not m.stripes:
+        return m
+
+    room, need = _stripe_margin(m, turned)
+    if room >= need:
+        return m
+    # Extend along the cable only and never outside the chosen cable ROI.
+    # Use image coordinates here so upright cables are handled as well.
+    a = 1 if _upright(recipe) else 0
+    box = list(recipe.inspection_region)
+    start, end = box[a], box[a] + box[a + 2]
+    # Snap the allowance to the same grid as the live search so one pixel
+    # of colour fringing does not shift the crop between Preview and Save.
+    pad = _LOCATE_SCALE * int(np.ceil(need / _LOCATE_SCALE))
+    box[a] = max(recipe.roi[a], start - pad)
+    box[a + 2] = min(recipe.roi[a] + recipe.roi[a + 2], end + pad) - box[a]
+    recipe.inspection_region = tuple(box)
+    turned_frame, turned = _turn(frame, recipe)
+    widened = detect(turned_frame, turned)
+    if not widened.reliable or len(widened.stripes) != len(m.stripes):
+        raise ValueError("Leave plain cable on both sides of this stripe group. "
+                         "Check that the box contains only this group.")
+    room, need = _stripe_margin(widened, turned)
+    if room < need:
+        raise ValueError("The cable ROI is too tight. Leave at least %d px of plain "
+                         "cable either side of the stripes." % int(np.ceil(need)))
+    return widened
 
 
 def _check_boxes(box: Optional[dict], area: Optional[dict]):
@@ -726,19 +811,16 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
     `roi` is the stripes ROI and `area` the cable ROI round it. Returns what
     was read, with "body", the nearer of CABLE_COLOURS, and "colour", the
     nearest of the engine's colours to most stripes, unless given, "count",
-    "stripe_width" and "span", and the outline of each stripe in frame
-    coordinates. "seen_body" and "seen_colour" are always the colours read,
-    so a colour given that the part doesn't show can be told apart. With
-    `count`, that many
-    stripes must be found. Raises ValueError with an operator-readable reason
-    when the group can't be taught from this picture.
+    "stripe_width", "span" and the adjusted "roi". Also returns each stripe's
+    outline in frame coordinates. "seen_body" and "seen_colour" are always
+    the colours read. With `count`, that many stripes must be found. Raises
+    ValueError when the group can't be taught from this picture.
     """
     presets = presets or _SHIPPED
     _check_boxes(roi, area)
-    recipe = _with_pitch(frame, _recipe("read", frame, {"roi": roi, "area": area}))
-    turned_frame, turned = _turn(frame, recipe)
+    recipe = _recipe("read", frame, {"roi": roi, "area": area, "body": body, "colour": colour})
     try:
-        m = detect(turned_frame, turned)
+        m = _prepare_group(frame, recipe)
     except SetupError as e:
         raise ValueError(str(e).capitalize() + ".")
     if m.presence != PRESENT:
@@ -753,13 +835,13 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
         raise ValueError("%d stripes found, but %d are expected. Check the ROIs and the "
                          "lighting; stripes that touch can't be told apart."
                          % (len(m.stripes), count))
-    _check_room(m, turned)
     # The nearest name, even one the shade is outside of: the operator
     # confirms it, and the check is taught the shade the part shows
     names = Counter(_stripe_name(st.lab, m.body_lab, presets) for st in m.stripes)
     seen_body = min(CABLE_COLOURS, key=lambda name: presets.get(name).distance(m.body_lab))
     seen_colour = names.most_common(1)[0][0]
     found = {
+        "roi": _box(recipe.inspection_region),
         "body": body or seen_body,
         "colour": colour or seen_colour,
         "seen_body": seen_body,
@@ -771,22 +853,12 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
     return found, _outlines(m, recipe, frame.shape[0])
 
 
-def _check_room(m, turned: Recipe) -> None:
-    """Raise ValueError if the stripes ROI leaves less plain cable either
-    side of the stripes than the widest stripe is wide.
-
-    The stripes are told from the cable by the plain cable beside them: a
-    ROI drawn snug round them reads on the picture taught from, but on the
-    line the noise between frames hides the end stripes, and a good part is
-    judged NG.
-    """
+def _stripe_margin(m, turned: Recipe):
+    """Plain cable available on the tighter side, and one stripe's width."""
     sx, _, sw, _ = turned.inspection_region
     xs = np.concatenate([np.asarray(st.polygon)[:, 0] for st in m.stripes])
     room = min(xs.min() - sx, sx + sw - xs.max())
-    need = max(st.width_px for st in m.stripes)
-    if room < need:
-        raise ValueError("The stripes ROI is too tight round the stripes. Draw it with "
-                         "at least %d px of plain cable either side of them." % int(np.ceil(need)))
+    return room, max(st.width_px for st in m.stripes)
 
 
 def teach(part_number: str, frames, groups: List[dict]) -> dict:
@@ -813,10 +885,12 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
             _check_boxes(group.get("roi"), group.get("area"))
             if not group.get("body") or not group.get("colour") or not group.get("count"):
                 raise ValueError("Choose the cable colour, stripe colour and count.")
-            recipe = _with_pitch(frames[0], _recipe(f"{part_number} G{n}", frames[0], group))
+            recipe = _recipe(f"{part_number} G{n}", frames[0], group)
+            first = _prepare_group(frames[0], recipe)
             session = TeachSession()
-            first_error = None
-            for frame in frames:
+            ok, msg = session.add_measurement(first, recipe)
+            first_error = None if ok else msg.replace("auto sample rejected: ", "")
+            for frame in frames[1:]:
                 turned_frame, turned = _turn(frame, recipe)
                 ok, msg = session.add_auto(turned_frame, turned)
                 if not ok and first_error is None:
@@ -825,7 +899,7 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
                 raise ValueError(first_error.capitalize() + ".")
             turned = _turn(frames[0], recipe)[1]
             session.build(turned)
-        except ValueError as e:
+        except (ValueError, SetupError) as e:
             raise ValueError(f"Group {n}: {e}")
         # Taught on the turned frame and the stretch round the stripes; the
         # ROIs are kept as drawn, and the stretch worked out again each time
@@ -834,9 +908,10 @@ def teach(part_number: str, frames, groups: List[dict]) -> dict:
         turned.detection = dict(recipe.detection)
         turned.detection["angle_centre_deg"] = float(np.median(session.angles))
         # The cable along its whole ROI, for stripes found anywhere on it
-        path_frame, path_recipe = _orient(frames[0], recipe)
-        turned.detection["cable_path"] = _cable_path(path_frame, path_recipe,
-                                                     float(np.median(session.cable_widths)))
+        if len(groups) == 1 and not turned.stripe_ref["achromatic"]:
+            path_frame, path_recipe = _orient(frames[0], recipe)
+            turned.detection["cable_path"] = _cable_path(path_frame, path_recipe,
+                                                         turned.cable_width_px)
         recipes.append(turned.to_dict())
     model = {
         "part_number": part_number,
@@ -861,7 +936,11 @@ def _stripe_coloured(bgr: np.ndarray, recipe: Recipe, ref: ColourReference) -> n
     """Which pixels of `bgr` are near the taught stripe colour `ref`."""
     lab = bgr_to_lab(bgr)
     c = chroma(lab)
-    near = (delta_e_2000(lab, ref.lab) < 1.5 * ref.tol) & (c >= 0.6 * ACHROMATIC_CHROMA)
+    # Most of the frame is neutral fixture or cable. Only pixels that can
+    # be chromatic need the expensive colour difference calculation.
+    coloured = c >= 0.6 * ACHROMATIC_CHROMA
+    near = np.zeros(c.shape, bool)
+    near[coloured] = delta_e_2000(lab[coloured], ref.lab) < 1.5 * ref.tol
     band = _ANY_SHADE.get(recipe.stripe_colour)
     if band is not None:
         # Any shade of the colour passes (see _AnyShade), so any is looked for
@@ -893,7 +972,7 @@ def _band_from_stripes(frame: np.ndarray, place: Recipe, presets: PresetStore):
         return None
     covered = np.flatnonzero(rows >= 0.3 * rows.max())
     extent = covered[-1] - covered[0] + 1
-    if not 0.5 * place.cable_width_px <= extent <= 1.6 * place.cable_width_px:
+    if abs(extent - place.cable_width_px) > place.detection["width_tolerance"] * place.cable_width_px + 0.5:
         return None
     cy = y0 + (covered[0] + covered[-1]) / 2.0
     rx, ry, rw, _ = place.roi
@@ -904,7 +983,8 @@ def _band_from_stripes(frame: np.ndarray, place: Recipe, presets: PresetStore):
 
 def _agrees(m, place: Recipe, band) -> bool:
     """True if the cable the engine found in `place` runs where `band`,
-    taken from its stripes, says, at much the same thickness."""
+    taken from its stripes, says. Keep its independently measured width
+    even if that width is wrong for the part."""
     if m.cable_polygon is None:
         return False
     rx, ry, rw, _ = place.roi
@@ -913,8 +993,7 @@ def _agrees(m, place: Recipe, band) -> bool:
     top = pts[0, 1] + (pts[1, 1] - pts[0, 1]) * (xm - pts[0, 0]) / (pts[1, 0] - pts[0, 0])
     bot = pts[3, 1] + (pts[2, 1] - pts[3, 1]) * (xm - pts[3, 0]) / (pts[2, 0] - pts[3, 0])
     centre, thickness = band
-    return (abs((top + bot) / 2.0 - ry - centre) <= 0.3 * thickness
-            and abs((bot - top) - thickness) <= PATH_WIDTH_TOL * thickness)
+    return abs((top + bot) / 2.0 - ry - centre) <= 0.3 * thickness
 
 
 def _located(frame: np.ndarray, recipe: Recipe, presets: PresetStore) -> Optional[Recipe]:
@@ -941,7 +1020,24 @@ def _located(frame: np.ndarray, recipe: Recipe, presets: PresetStore) -> Optiona
     k = _LOCATE_SCALE
     small = cv2.resize(crop, (max(1, crop.shape[1] // k), max(1, crop.shape[0] // k)),
                        interpolation=cv2.INTER_AREA)
-    near = _stripe_coloured(small, recipe, ref)
+    path = recipe.detection.get("cable_path")
+    if path:
+        # A clamp, label or second wire can have more of the taught colour
+        # than the stripes. Follow the measured cable, leaving room for
+        # normal variation in fixture position. Work at preview resolution
+        # and only convert the pixels in this strip to Lab.
+        px, py, _, widths = np.asarray(path, float).T
+        xs = ax + (np.arange(small.shape[1]) + 0.5) * aw / small.shape[1]
+        ys = ay + (np.arange(small.shape[0]) + 0.5) * ah / small.shape[0]
+        centre = np.interp(xs, px, py)
+        margin = np.maximum(1.25 * np.interp(xs, px, widths), sh / 2)
+        corridor = np.abs(ys[:, None] - centre) <= margin
+        if not corridor.any():
+            return None
+        near = np.zeros(corridor.shape, bool)
+        near[corridor] = _stripe_coloured(small[corridor], recipe, ref)
+    else:
+        near = _stripe_coloured(small, recipe, ref)
     # Scored over windows as wide as the stripes ROI and as high as the
     # cable: a group of stripes fills one, a patch of a like colour on the
     # bench beside them doesn't, nor pulls the stripes ROI off them
@@ -1018,6 +1114,34 @@ def _near(a, b) -> bool:
     return abs(a[0] - b[0]) <= a[2] / 4 and abs(a[1] - b[1]) <= a[3] / 4
 
 
+def _fixture_only(m, recipe: Recipe, presets: PresetStore) -> bool:
+    """Can a moderate change in fixture brightness be checked against the part?
+
+    Reflections off the metal jaws can change the background much more than
+    the cable. Require measured edges, a stable neutral body and every painted
+    band within the original taught limits. Never relax colour tolerances or
+    compensate a clipped, blurred or otherwise doubtful image.
+    """
+    if (recipe.lighting_ref_l is None or m.background_l is None or not m.reliable
+            or not recipe.is_calibrated or recipe.detection.get("cable_band")
+            or not m.stripes or len(m.stripes) != recipe.stripe_count):
+        return False
+    limit = recipe.detection["lighting_tol_l"]
+    if not limit < abs(m.background_l - recipe.lighting_ref_l) <= 2 * limit:
+        return False
+    body = recipe.body_reference(presets)
+    paint = recipe.stripe_reference(presets)
+    if (body is None or not body.achromatic or paint is None or paint.achromatic
+            or m.body_lab is None or not body.matches(m.body_lab)
+            or float(delta_e_2000(m.body_lab, body.lab)) > body.tol):
+        return False
+    pitch = recipe.geometry.get("expected_spacing_px")
+    if pitch and any(abs(gap - pitch) > 0.2 * pitch
+                     for gap in np.diff([s.centre_px for s in m.stripes])):
+        return False
+    return all(not s.saturated and paint.matches(s.lab) for s in m.stripes)
+
+
 def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool = False,
            held: Optional[dict] = None):
     """The engine's measurement and verdict for one group in one frame.
@@ -1042,6 +1166,9 @@ def _judge(frame: np.ndarray, recipe: Recipe, presets: PresetStore, roam: bool =
             place = place.copy()
             place.detection["cable_band"] = band
             m = detect(turned_frame, place)
+        if _fixture_only(m, place, presets):
+            place = place.copy()
+            place.lighting_ref_l = None
         shades = _stripe_shades(place, presets)
         if shades is not None:
             place = place.copy()
@@ -1144,97 +1271,106 @@ def _inspect_still(part_number: str, frame: np.ndarray, groups: List[Recipe],
 
 def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[Recipe],
                   frame_size):
-    """Judge each group with the engine's inspection cycle on the check's camera.
+    """Judge all groups on a shared window of fresh, steady frames.
 
-    As in the marker app, a result needs several fresh frames in a row with
-    the cable still and the same verdict; a cable that keeps moving until
-    the cycle's time runs out gives INDETERMINATE. Frames that disagree,
-    such as one borderline frame among passes on a good part, start a fresh
-    set, until LIVE_TIMEOUT_S; only then is the last set that disagreed
-    judged. Returns (results, frame judged), or (None, message) when the
-    camera fails or gives frames of the wrong size.
+    If any group moves, discard the partial window for every group. Retry
+    disagreement as a whole so a result and its picture always describe
+    the same cable at the same instant.
     """
-    cycles = []
     scale = time_scale(frame_size)
-    live_timeout = LIVE_TIMEOUT_S * scale
+    required = max(r.cycle["frames_required"] for r in groups)
+    timeout = max(r.cycle["cycle_timeout_s"] for r in groups) * scale
+    cycles = []
     for recipe in groups:
         cycle = InspectionCycle(recipe.cycle)
-        cycle.cfg["cycle_timeout_s"] *= scale
+        cycle.configure({"frames_required": required, "cycle_timeout_s": timeout})
         cycle.set_recipe(recipe.name, recipe.version)
         cycles.append(cycle)
-    done = [None] * len(groups)
-    # Each group's verdict on every frame fed to its cycle
-    fed = [[] for _ in groups]
-    # Each group's last set of frames that disagreed, judged if no set agrees
-    mixed = [None] * len(groups)
-    # Where each group's stripes were last found (see _places)
+
     held = [{} for _ in groups]
-    frame, count = stream.read_after(0, timeout=5.0)
-    started = time.time()
+    # The preview may still contain a frame from before START.
+    last = stream.frames_read()
+    frame, count = stream.read_after(last, timeout=5.0, copy=False)
+    started = time.monotonic()
+    deadline = started + LIVE_TIMEOUT_S * scale
     for cycle in cycles:
-        # Only frames from here on count
-        cycle.trigger(started, count - 1)
+        cycle.trigger(started, last)
+    fed = deque(maxlen=required)
+    mixed = None
     while frame is not None:
         if (frame.shape[1], frame.shape[0]) != tuple(frame_size):
             return None, (f"{check.name} gives {frame.shape[1]}x{frame.shape[0]} frames, "
                           f"but this part was taught at {frame_size[0]}x{frame_size[1]}. "
                           f"Re-teach it.")
-        now = time.time()
-        for i, (recipe, cycle) in enumerate(zip(groups, cycles)):
-            if done[i] is not None:
-                continue
+        now = time.monotonic()
+        readings = []
+        for i, recipe in enumerate(groups):
             try:
                 m, verdict = _judge(frame, recipe, check.presets, len(groups) == 1, held[i])
             except SetupError as e:
-                done[i] = GroupResult(ok=False, colour=recipe.stripe_colour,
-                                      expected=recipe.stripe_count,
-                                      region=tuple(recipe.roi), seen="not judged",
-                                      status="ERROR", reasons=[str(e)])
-                continue
+                return None, f"{check.name} group {i + 1}: {e}"
             _log_frame(part_number, i + 1, count, m, verdict)
-            fed[i].append(verdict)
-            res = cycle.on_frame(FrameResult(count, now, m, verdict, frame), now) \
-                or cycle.tick(now)
-            if res is not None:
-                shown = res.frame.measurement if res.frame is not None else None
-                # The frames it was given on, all in a row; with fewer than
-                # the cycle needs, it timed out with no steady set
-                steady = res.frames_used >= cycle.cfg["frames_required"]
-                result = (res, shown, fed[i][-res.frames_used:] if steady else [])
-                if steady and len(set(res.frame_statuses)) > 1 \
-                        and now - started < live_timeout:
-                    mixed[i] = result
-                    print(f"[STRIPES] {part_number} G{i + 1}: frames disagree "
-                          f"({', '.join(res.frame_statuses)}), taking a fresh set")
-                    cycle.trigger(now, count)
-                elif not steady and mixed[i] is not None:
-                    # Out of time looking for a set that agrees
-                    done[i] = mixed[i]
-                else:
-                    done[i] = result
-            elif mixed[i] is not None and now - started >= live_timeout:
-                done[i] = mixed[i]
-        if all(d is not None for d in done):
+            readings.append(FrameResult(count, now, m, verdict, frame))
+
+        if len(cycles) > 1 and any(c.breaks_stability(f) for c, f in zip(cycles, readings)):
+            for cycle in cycles:
+                cycle.restart_window()
+        fed.append([f.verdict for f in readings])
+        results = [c.on_frame(f, now) for c, f in zip(cycles, readings)]
+        if results[0] is not None:
+            steady = results[0].frames_used >= required
+            if not steady and mixed is not None:
+                results, fed = mixed
+                break
+            if not steady or now >= deadline or all(len(set(r.frame_statuses)) == 1
+                                                    for r in results):
+                break
+            mixed = results, fed
+            print(f"[STRIPES] {part_number}: frames disagree, taking a fresh set")
+            fed = deque(maxlen=required)
+            for cycle in cycles:
+                cycle.trigger(now, count)
+        elif mixed is not None and now >= deadline:
+            results, fed = mixed
             break
-        frame, count = stream.read_after(count, timeout=2.0)
-    if any(d is None for d in done):
+        frame, count = stream.read_after(count, timeout=2.0, copy=False)
+    else:
         return None, f"{check.name} stopped giving frames"
 
-    # The frame shown is the one the first group's result was judged on
-    first = done[0]
-    shown_frame = (first[0].frame.image if isinstance(first, tuple) and first[0].frame
-                   is not None else frame)
-    results = []
-    for n, (recipe, d) in enumerate(zip(groups, done), start=1):
-        if isinstance(d, GroupResult):
-            results.append(d)
-            _log_group(part_number, n, d)
-            continue
-        res, m, verdicts = d
-        results.append(_group_result(recipe, m, res.verdict, shown_frame.shape[0], verdicts))
-        _log_group(part_number, n, results[-1],
+    shown = results[0].frame
+    shown_frame = shown.image if shown is not None else frame
+    groups_found = []
+    for i, (recipe, res) in enumerate(zip(groups, results)):
+        m = res.frame.measurement if res.frame is not None else None
+        verdicts = [v[i] for v in fed] if res.frames_used >= required else []
+        result = _group_result(recipe, m, res.verdict, shown_frame.shape[0], verdicts)
+        groups_found.append(result)
+        _log_group(part_number, i + 1, result,
                    f" ({res.frames_used} frames: {', '.join(res.frame_statuses) or 'none'})")
-    return results, shown_frame
+    return groups_found, shown_frame
+
+
+def _inspection_recipe(group: dict, frame_size) -> Recipe:
+    """Check the taught values before the engine can substitute defaults."""
+    r = Recipe.from_dict(group)
+    if (type(group.get("stripe_count")) is not int or r.stripe_count < 1
+            or not r.has_regions or not r.is_calibrated or r.image_size != tuple(frame_size)
+            or not _contains((0, 0, *frame_size), r.roi)
+            or not _contains(r.roi, r.inspection_region)
+            or not r.cable_width_px or not 0 < r.cable_width_px <= max(frame_size)
+            or type(r.cycle["frames_required"]) is not int or r.cycle["frames_required"] < 1):
+        raise ValueError("incomplete stripe group")
+    for name, data in ((r.body_colour, r.body_ref), (r.stripe_colour, r.stripe_ref)):
+        ref = ColourReference.from_dict(data)
+        if (ref.name != name or ref.lab.shape != (3,) or not np.isfinite(ref.lab).all()
+                or not all(0 < v < float("inf") for v in (ref.tol, ref.tol_l, ref.max_chroma))):
+            raise ValueError("invalid taught colour")
+    path = r.detection.get("cable_path")
+    if path:
+        points = np.asarray(path, float)
+        if points.ndim != 2 or points.shape[1] != 4 or not np.isfinite(points).all():
+            raise ValueError("invalid cable path")
+    return r
 
 
 def inspect(check: StripeCheck, part_number: str,
@@ -1255,17 +1391,26 @@ def inspect(check: StripeCheck, part_number: str,
 
     model = check.load_model(part_number)
     if model is None:
+        if check.has_model(part_number):
+            return _error(f"Cannot read stripe model for '{part_number}'. Check or re-teach it.")
         return _error(f"No stripe model for '{part_number}'")
     if needs_reteach(model):
         return _error(f"'{part_number}' was taught with the earlier stripe check. "
                       f"Re-teach it.")
-    groups = [Recipe.from_dict(g) for g in groups_of(model)]
+    try:
+        fw, fh = model["frame_size"]
+        if not all(type(v) is int and v > 0 for v in (fw, fh)):
+            raise ValueError("invalid frame size")
+        groups = [_inspection_recipe(g, (fw, fh)) for g in groups_of(model)]
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError):
+        return _error(f"Invalid stripe model for '{part_number}'. Re-teach it.")
     if not groups:
         return _error(f"The stripe model for '{part_number}' has no stripe groups")
 
     live = frame is None
     if not live:
-        fw, fh = model.get("frame_size", [frame.shape[1], frame.shape[0]])
+        if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+            return _error("The stripe check needs an 8-bit colour picture.")
         if (frame.shape[1], frame.shape[0]) != (fw, fh):
             return _error(f"This picture is {frame.shape[1]}x{frame.shape[0]}, "
                           f"but this part was taught at {fw}x{fh}.")

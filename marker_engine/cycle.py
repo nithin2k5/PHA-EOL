@@ -116,6 +116,14 @@ class InspectionCycle:
     def busy(self) -> bool:
         return self.phase == ACQUIRING
 
+    def breaks_stability(self, fr: FrameResult) -> bool:
+        """Whether a new frame invalidates this cycle's steady run."""
+        return bool(self._buffer) and not self._stable(self._buffer[-1], fr)
+
+    def restart_window(self) -> None:
+        """Discard a partial set without extending the acquisition timeout."""
+        self._buffer.clear()
+
     # -- inputs -------------------------------------------------------------------
     def on_frame(self, fr: FrameResult, now: float) -> CycleResult | None:
         if self.phase == CAMERA_DOWN:
@@ -141,8 +149,8 @@ class InspectionCycle:
             return None
         if now - self._start_t > self.cfg["cycle_timeout_s"]:
             return self._timeout(now)
-        if self._buffer and not self._stable(self._buffer[-1], fr):
-            self._buffer = []
+        if self.breaks_stability(fr):
+            self.restart_window()
         self._buffer.append(fr)
         if len(self._buffer) >= self.cfg["frames_required"]:
             return self._finalise(now)
@@ -174,7 +182,10 @@ class InspectionCycle:
         if da > self.cfg["stability_deg"] or dy > self.cfg["stability_px"]:
             return False
         if len(ma.stripes) == len(mb.stripes) and ma.stripes:
-            shift = max(abs(sa.centre_px - sb.centre_px) for sa, sb in zip(ma.stripes, mb.stripes))
+            # A roaming inspection region follows the paint. Its local stripe
+            # coordinates can be identical while the part is still moving.
+            shift = max(float(np.max(np.abs(sa.polygon.mean(axis=0) - sb.polygon.mean(axis=0))))
+                        for sa, sb in zip(ma.stripes, mb.stripes))
             if shift > self.cfg["stability_px"]:
                 return False
         return True

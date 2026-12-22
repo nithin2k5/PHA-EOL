@@ -4208,10 +4208,8 @@ def _open_stripe_teach(parent, check, part_number=None):
             box_note.config(text="Inside the cable ROI, drag a box round this group's "
                                  "stripes, with a little cable either side.", fg=TXT_FAINT)
         else:
-            box_note.config(text="Stripes ROI %d × %d px. The good part's stripes are taught "
-                                 "from inside it; with one group, they are looked for along "
-                                 "the whole cable ROI on the line. Drag its edges on the "
-                                 "picture to adjust it."
+            box_note.config(text="Stripes ROI %d × %d px. The box widens if the end stripes "
+                                 "need more plain cable. Drag its edges to adjust it."
                                  % (g["roi"]["width"], g["roi"]["height"]),
                             fg=TXT_FAINT)
 
@@ -4325,6 +4323,7 @@ def _open_stripe_teach(parent, check, part_number=None):
             out["error"] = str(e)
             return out
         # The colours are left to the operator; only the count is filled in
+        out["roi"] = out["model"]["roi"]
         out["count"] = g["count"] or out["model"]["count"]
         return out
 
@@ -4597,10 +4596,10 @@ def _open_stripe_teach(parent, check, part_number=None):
         if cam["enabled"] and (fw, fh) != (cam["width"], cam["height"]):
             if not messagebox.askyesno(
                     "Resolution Mismatch",
-                    "This image is %d×%d but " + cam_name + " is set to %d×%d.\n\n"
-                    "The check will refuse frames of a different size, so this part "
-                    "will fail on the line until it is re-taught.\n\nSave anyway?"
-                    % (fw, fh, cam["width"], cam["height"]), parent=win):
+                    f"This image is {fw}×{fh} but {cam_name} is set to "
+                    f"{cam['width']}×{cam['height']}.\n\n"
+                    "The check will refuse frames of a different size. Match the camera "
+                    "size or re-teach the part before testing.\n\nSave anyway?", parent=win):
                 return
         # Teaching on 4K frames takes seconds: done on a thread, so the
         # window keeps answering rather than Windows calling it not responding

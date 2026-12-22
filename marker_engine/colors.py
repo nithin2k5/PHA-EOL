@@ -17,8 +17,9 @@ def bgr_to_lab(bgr: np.ndarray) -> np.ndarray:
     arr = np.asarray(bgr)
     shape = arr.shape
     img = arr.reshape(-1, 1, 3) if arr.ndim == 2 else arr
-    lab = cv2.cvtColor(img.astype(np.float32) / 255.0, cv2.COLOR_BGR2LAB)
-    return lab.reshape(shape).astype(np.float32)
+    normalised = img.astype(np.float32)
+    normalised /= 255.0
+    return cv2.cvtColor(normalised, cv2.COLOR_BGR2LAB).reshape(shape)
 
 
 def lab_to_bgr(lab) -> tuple[int, int, int]:
@@ -224,7 +225,11 @@ def rank_colours(lab, refs) -> list[tuple[str, float]]:
 
 def nearest_colour_name(lab, refs, ambiguity_ratio: float = 0.85) -> tuple[str, float]:
     """Best-matching name, or 'unknown' / 'A|B' when no or several references match."""
-    ranked = rank_colours(lab, refs)
+    return ranked_colour_name(rank_colours(lab, refs), ambiguity_ratio)
+
+
+def ranked_colour_name(ranked, ambiguity_ratio: float = 0.85) -> tuple[str, float]:
+    """Label an observation using the scores already computed by rank_colours."""
     if not ranked or ranked[0][1] > 1.0:
         return "unknown", ranked[0][1] if ranked else float("inf")
     if len(ranked) > 1 and ranked[1][1] <= 1.0 and ranked[0][1] / max(ranked[1][1], 1e-6) > ambiguity_ratio:
