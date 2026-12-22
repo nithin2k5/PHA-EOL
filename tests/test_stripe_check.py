@@ -122,6 +122,35 @@ class StripeCheckTests(unittest.TestCase):
                     sample(colours=["orange", "red", "orange"])):
             self.assertEqual(check.inspect("part", bad).judgement, "NG")
 
+    def test_thick_reflection_does_not_halve_the_cable(self):
+        # A 24 px glossy cable with a nine-row reflection, dark bench on
+        # one side of the group and light bench on the other.
+        def sample(centres=(370, 396, 422), seed=0):
+            frame = np.full((200, 800, 3), 45, np.uint8)
+            frame[:, 405:] = 130
+            band = frame[88:112]
+            band[:] = (10, 4, 4)
+            for x in centres:
+                band[:, x - 6:x + 6] = (10, 85, 250)
+            band[8:17] = np.minimum(band[8:17].astype(np.int16) + 170, 238)
+            noise = np.random.default_rng(seed).integers(-2, 3, frame.shape, dtype=np.int16)
+            noisy = np.clip(frame + noise, 0, 255).astype(np.uint8)
+            return cv2.GaussianBlur(noisy, (0, 0), 0.8)
+
+        g = dict(area=dict(x=20, y=40, width=760, height=126),
+                 roi=dict(x=341, y=67, width=111, height=66),
+                 body="black", colour="orange", count=3)
+        found, outlines = stripes.read_group(sample(), g["roi"], g["area"])
+        self.assertEqual(found["count"], 3)
+        for box in outlines:
+            self.assertGreater(np.ptp(box[:, 1]), 19)
+        g["roi"] = found["roi"]
+        self.check.teach("part", sample(), [g])
+        good = self.check.inspect("part", sample(seed=3))
+        self.assertTrue(good.ok, good.error)
+        for bad in (sample((370, 422)), sample((344, 370, 396, 422))):
+            self.assertEqual(self.check.inspect("part", bad).judgement, "NG")
+
     def test_clipped_stripe_cannot_be_taught(self):
         g = group(width=60)
         with self.assertRaises(ValueError):

@@ -262,6 +262,14 @@ ANGLE_TOL_DEG = 1.5
 # never taken out.
 HIGHLIGHT_IN_STRIPES_ROI = 0.35
 REFLECTION_PX = 8
+# Once the cable's thickness is known, a line up to this share of it is taken
+# out if that is more: a thick glossy cable reflects a line wider than
+# REFLECTION_PX, and the strip of cable beside it was taken for the cable.
+REFLECTION_IN_CABLE = 0.45
+
+# Stripes go right round the cable. If their paint stands this many times
+# taller than the cable found, only part of the cable was found.
+PAINT_OVER_CABLE = 1.4
 
 
 @dataclass
@@ -579,10 +587,11 @@ def _edge_settings(recipe: Recipe, sh: int, height: int):
     """Use the same limits for tracing and judging the cable."""
     scale = recipe.detection["pixel_scale"]
     low, high = CABLE_IN_STRIPES_ROI
+    reflection = max(REFLECTION_PX * scale, REFLECTION_IN_CABLE * (recipe.cable_width_px or 0))
     recipe.detection.update(
         min_cable_width_frac=min(low * sh, NARROWEST_CABLE_PX * scale) / height,
         max_cable_width_frac=min(0.95, high * sh / height),
-        highlight_max_px=int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, REFLECTION_PX * scale)),
+        highlight_max_px=int(min(HIGHLIGHT_IN_STRIPES_ROI * sh, reflection)),
         one_edge_enough=True)
 
 
@@ -654,8 +663,9 @@ def _cable_path(frame: np.ndarray, recipe: Recipe, width: float) -> list:
         r = recipe.copy()
         r.roi = (x0, y0, x1 - x0, y1 - y0)
         r.inspection_region = (x - 10, y0, 20, y1 - y0)
-        r.cable_width_px = None
+        r.cable_width_px = width
         _edge_settings(r, sh, y1 - y0)
+        r.cable_width_px = None
         r.detection.update(angle_centre_deg=None, max_angle_deg=12.0, cable_band=None)
         try:
             m = detect(frame, r, outline_only=True)
@@ -720,6 +730,57 @@ def _recipe(name: str, frame: np.ndarray, group: dict) -> Recipe:
                   detection={"min_cable_width_frac": MIN_CABLE_WIDTH, "pixel_scale": scale})
 
 
+def _paint_height(frame: np.ndarray, turned: Recipe, m) -> Optional[float]:
+    """How tall the coloured stripes found stand across the cable, or None
+    when they have too little colour to tell. A reflection along the cable
+    washes the paint out, so a gap as thick as one is bridged."""
+    if m.body_lab is None or not m.stripes:
+        return None
+    _, sy, _, sh = turned.inspection_region
+    y0, y1 = max(0, sy), min(frame.shape[0], sy + sh)
+    bridge = max(3, int(HIGHLIGHT_IN_STRIPES_ROI * sh))
+    heights = []
+    for st in m.stripes:
+        colour = float(np.hypot(*(st.lab[1:] - m.body_lab[1:])))
+        if colour < 2 * STRIPE_CHROMA_MIN:
+            continue                    # black, grey or white
+        xc, yc = np.asarray(st.polygon).mean(axis=0)
+        half = max(1, int(st.width_px / 4))
+        x0, x1 = max(0, int(xc) - half), int(xc) + half + 1
+        rows = np.median(bgr_to_lab(frame[y0:y1, x0:x1]), axis=1)
+        painted = np.flatnonzero(((rows[:, 1:] - m.body_lab[1:])
+                                  @ (st.lab[1:] - m.body_lab[1:])) > 0.4 * colour ** 2)
+        for run in np.split(painted, np.flatnonzero(np.diff(painted) > bridge) + 1):
+            if len(run) and run[0] - 2 <= yc - y0 <= run[-1] + 2:
+                heights.append(run[-1] - run[0] + 1)
+    return float(np.median(heights)) if heights else None
+
+
+def _whole_cable(frame: np.ndarray, recipe: Recipe, turned_frame, turned: Recipe, m):
+    """The reading `m`, or a new one if it took in only part of the cable.
+
+    A thick reflection along a glossy cable can pass for one of its edges.
+    The dark strip beside it then reads as a thinner cable, on which the gap
+    between two stripes can count as a stripe. The paint shows the cable's
+    thickness, which is kept in `recipe` when the cable is found to match.
+    """
+    height = _paint_height(turned_frame, turned, m) if m.presence == PRESENT else None
+    if height is None or height < PAINT_OVER_CABLE * m.cable_width_px:
+        return turned, m
+    wider = recipe.copy()
+    wider.cable_width_px = height
+    turned = _turn(frame, wider)[1]
+    whole = detect(turned_frame, turned)
+    if (whole.presence != PRESENT or not whole.stripes
+            or abs(whole.cable_width_px - height) > PATH_WIDTH_TOL * height):
+        # Half a cable must not be taught as a whole one
+        m.issues.append("only part of the cable's thickness found - check the reflection "
+                        "along the cable, or draw the stripes ROI closer to it")
+        return _turn(frame, recipe)[1], m
+    recipe.cable_width_px = whole.cable_width_px
+    return turned, whole
+
+
 def _prepare_group(frame: np.ndarray, recipe: Recipe):
     """Measure the first teach frame, setting pitch and safe margins in place.
 
@@ -734,6 +795,7 @@ def _prepare_group(frame: np.ndarray, recipe: Recipe):
         recipe.detection["pixel_scale"] = 1.0
         turned_frame, turned = _turn(frame, recipe)
         m = detect(turned_frame, turned)
+    turned, m = _whole_cable(frame, recipe, turned_frame, turned, m)
     if len(m.stripes) >= 2:
         gaps = np.diff(sorted(st.centre_px for st in m.stripes))
         pitch = round(float(gaps.min()), 1)
@@ -821,6 +883,15 @@ def read_group(frame: np.ndarray, roi: dict, area: Optional[dict] = None,
     recipe = _recipe("read", frame, {"roi": roi, "area": area, "body": body, "colour": colour})
     try:
         m = _prepare_group(frame, recipe)
+        if colour is None and m.presence == PRESENT and m.stripes and m.body_lab is not None:
+            # Coloured stripes are told from the cable by colour once theirs
+            # is known. Read them that way here too, as Save will.
+            seen = Counter(_stripe_name(st.lab, m.body_lab, presets)
+                           for st in m.stripes).most_common(1)[0][0]
+            if seen not in _COLOURLESS:
+                recipe = _recipe("read", frame, {"roi": roi, "area": area, "body": body,
+                                                 "colour": seen})
+                m = _prepare_group(frame, recipe)
     except SetupError as e:
         raise ValueError(str(e).capitalize() + ".")
     if m.presence != PRESENT:
