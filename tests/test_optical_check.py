@@ -29,7 +29,8 @@ SIDES = {"left": None, "top": cv2.ROTATE_90_CLOCKWISE, "right": cv2.ROTATE_180,
          "bottom": cv2.ROTATE_90_COUNTERCLOCKWISE}
 
 
-def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0, seed=0):
+def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0, seed=0,
+          grey_foam=False, foam_end=FOAM[1]):
     """A grey cable with a cap turned `turn` degrees at its sleeve, in a
     fixture with bright blocks either side of the cap, and a foam."""
     rng = np.random.default_rng(seed)
@@ -43,8 +44,10 @@ def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0,
     cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 140), (W, 160), (95, 80, 75), -1)     # cable
     cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 146), (W, 149), (150, 135, 130), -1)
     if foam:
-        texture = 45 + rng.normal(0, 14, (52, FOAM[1] - FOAM[0], 1))
-        img[124:176, FOAM[0]:FOAM[1]] = texture
+        size = (52, foam_end - FOAM[0], 1)
+        # As dark and as light as the cable, if grey: only its grain differs
+        texture = 107 + rng.normal(0, 45, size) if grey_foam else 45 + rng.normal(0, 14, size)
+        img[124:176, FOAM[0]:foam_end] = texture
     if cap is not None:
         layer, mask = np.zeros_like(img), np.zeros((H, W), np.float32)
         x0, x1 = int(TIP[0]), int(SLEEVE[0])
@@ -85,10 +88,10 @@ class OpticalCheckTest(unittest.TestCase):
         self.addCleanup(setattr, optical_check, "_MODELS_ROOT", root)
         self.code = None
 
-    def teach(self, side="left"):
+    def teach(self, side="left", **kw):
         self.code = SIDES[side]
         self.check = optical_check.OpticalCheck("cam1")
-        frame = self.turned_picture(scene())
+        frame = self.turned_picture(scene(**kw))
         self.check.save_scale(frame, [(20, 20), (220, 20)], 20.0)
         boxes = [rotated_box(b, self.code) for b in (ROI, CAP_BOX, FOAM_BOX)]
         _, result = self.check.teach("part", [frame], boxes[0], boxes[1], side, LIMITS, boxes[2])
@@ -138,6 +141,18 @@ class OpticalCheckTest(unittest.TestCase):
                    dict(cap=None, blocks=False),
                    dict(foam=False), dict(foam=False, turn=6)):
             self.assertFalse(self.inspect(**kw).ok, kw)
+
+    def test_foam_as_grey_as_its_cable(self):
+        for side in ("left", "bottom"):
+            self.teach(side, grey_foam=True)
+            for kw in (dict(), dict(turn=6), dict(gain=0.6), dict(gain=1.3), dict(turn=-6, gain=0.7)):
+                self.assert_good(self.inspect(grey_foam=True, **kw), (side, kw))
+        # Shorter and longer foams are measured as they are
+        for end in (740, 820):
+            result = self.inspect(grey_foam=True, foam_end=end)
+            self.assertEqual(result.judgement, "NG", result.error)
+            self.assertAlmostEqual(result.b_mm, (end - FOAM[0]) * MM_PER_PX, delta=0.5)
+        self.assertFalse(self.inspect(foam=False).ok)
 
     def test_scale_comes_from_two_points_in_any_direction(self):
         check = optical_check.OpticalCheck("cam1")

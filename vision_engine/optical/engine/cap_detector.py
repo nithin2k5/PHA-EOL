@@ -141,6 +141,7 @@ SURE_MATCH = 0.8
 # cable, that counts as plainly seen, and the contrast it is then worth.
 CLEAR_FACE = 3.0
 CLEAR_FACE_CONTRAST = 0.6
+SURE_MATCH_CONTRAST = 0.45  # ... and what a sure match is worth, its end face faint
 
 
 def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: float, w_base: float,
@@ -177,6 +178,9 @@ def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: fl
     # The fixture beside the wire can measure as thick as the cap, and no
     # step in width is left at the tip; its end face is seen all the same
     contrast = max(contrast, CLEAR_FACE_CONTRAST * float(np.clip((face - 1.0) / (CLEAR_FACE - 1.0), 0, 1)))
+    if score >= SURE_MATCH:
+        # Its place is known from the whole of its outline, the tip's included
+        contrast = max(contrast, SURE_MATCH_CONTRAST)
     end = int(np.floor(foam_start))
     # The cap itself has been seen: only the cable after it can be hidden
     lo_i = max(int(np.ceil(start)), b)

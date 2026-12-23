@@ -239,7 +239,8 @@ class MeasurementEngine:
             # Kept with the part when it is taught, to find the foam again
             res.details.update(foam_method="look", foam_box_from_tip=[
                 round(box[0] - s_tip, 1), round(box[1] - s_tip, 1), round(box[2], 1), round(box[3], 1)],
-                foam_look={"look": taught.look, "half": round(taught.width, 1)})
+                foam_look={"look": taught.look, "half": round(taught.width, 1),
+                           "grain": taught.grain})
         if taught is None and not foam.candidates:
             raise DetectionError("Foam section not found completely inside the region of interest. "
                                  "Check the ROI, lighting and the foam detection settings.")
