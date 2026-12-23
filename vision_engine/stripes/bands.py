@@ -745,8 +745,9 @@ def combine(reads: List[dict]) -> dict:
 
 # ── Judging ─────────────────────────────────────────────────────────────────
 
-def same_paint(lab, taught: dict, any_shade: Optional[dict] = None) -> bool:
-    """True if a stripe of shade `lab` is painted as the good part's are.
+def paint_fault(lab, taught: dict, any_shade: Optional[dict] = None) -> Optional[str]:
+    """What is wrong with a stripe of shade `lab`, or None if it is painted
+    as the good part's are.
 
     Coloured paint is told by its hue, which stays when the light changes;
     its strength and lightness only have to be of the same order. White,
@@ -754,18 +755,34 @@ def same_paint(lab, taught: dict, any_shade: Optional[dict] = None) -> bool:
     """
     lab, paint = np.asarray(lab, float), np.asarray(taught["paint"], float)
     c, c0 = float(_chroma(lab)), float(_chroma(paint))
+    step = lab[0] - paint[0]
     if taught["line"]:
-        step = lab[0] - paint[0]
         # Nothing is lighter than white or darker than black
         if (paint[0] > 80 and step > 0) or (paint[0] < 30 and step < 0):
             step = 0.0
-        return abs(step) <= taught["light_tol"] and c <= max(JACKET_CHROMA, c0 + 8.0)
+        if c > max(JACKET_CHROMA, c0 + 8.0):
+            return "has a colour"
+        return None if abs(step) <= taught["light_tol"] else "too light" if step > 0 else "too dark"
     if any_shade and c >= any_shade["min_chroma"] and lab[0] >= any_shade["min_l"] \
             and _hue_gap(_hue(lab), any_shade["hue"]) <= any_shade["hue_tol"]:
-        return True
-    return (c >= max(0.55 * c0, 8.0) and c <= 1.7 * c0 + 5.0
-            and _hue_gap(_hue(lab), _hue(paint)) <= taught["hue_tol"]
-            and abs(lab[0] - paint[0]) <= taught["light_tol"] + 7.0)
+        return None
+    if c < max(0.35 * c0, 8.0):
+        return "too pale, %.0f of %.0f" % (c, c0)
+    # Where paint is thin the cable shows through and pulls its hue towards
+    # the cable's own. Seen from the cable's colour, it is still the same hue
+    jacket = np.array([0.0, *taught["jacket"][1:]])
+    hue = min(_hue_gap(_hue(lab), _hue(paint)), _hue_gap(_hue(lab - jacket), _hue(paint - jacket)))
+    if hue > taught["hue_tol"]:
+        return "hue %.0f off, %.0f allowed" % (hue, taught["hue_tol"])
+    if c > 2.0 * c0 + 5.0:
+        return "too strong, %.0f of %.0f" % (c, c0)
+    room = taught["light_tol"] + 7.0
+    return None if abs(step) <= room else "%.0f too %s, %.0f allowed" % (
+        abs(step), "light" if step > 0 else "dark", room)
+
+
+def same_paint(lab, taught: dict, any_shade: Optional[dict] = None) -> bool:
+    return paint_fault(lab, taught, any_shade) is None
 
 
 def _dimmed(group, taught: dict) -> bool:
@@ -951,7 +968,9 @@ def _judge_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Option
     if off_colour and _dimmed(group, taught):
         faults.append("the light is not as it was when taught - check the lamp and the exposure")
     elif off_colour:
-        wrong.append("wrong colour: stripe %s" % ", ".join(map(str, off_colour)))
+        wrong.append("wrong colour: " + ", ".join(
+            "stripe %d (%s)" % (i, paint_fault(group[i - 1].lab, taught, any_shade))
+            for i in off_colour))
     elif n == expected:
         ratio = [b.width / width for b in group]
         slack = 1.5 / width     # reading to whole pixels
@@ -1063,9 +1082,10 @@ def judge(frame: np.ndarray, taught: dict, area, roi=None,
         if roi is not None and not any(
                 look[0] <= axis.x + b.centre <= look[0] + look[2] for b in reading.bands):
             continue
-        # The same stripes found again by another search
+        # The same stripes found again, by another search or by their other
+        # half: another cable lies at least a cable's thickness away
         spots = [b.polygon.mean(axis=0) for b in reading.bands]
-        if any(np.abs(p - b.polygon.mean(axis=0)).max() < 0.5 * height
+        if any((np.abs(p - b.polygon.mean(axis=0)) < [0.5 * height, 0.9 * height]).all()
                for p in spots for r in readings for b in r.bands):
             continue
         readings.append(reading)
@@ -1087,8 +1107,8 @@ def judge(frame: np.ndarray, taught: dict, area, roi=None,
     # one, or a spare cable in the ROI. Either way the part can't pass.
     if best.on_cable and roi is None:
         for r in readings[1:]:
-            if not r.on_cable or right(r) < min(2, taught["count"]):
-                continue
+            if not r.on_cable or r.odd_height or right(r) < min(2, taught["count"]):
+                continue        # a hose or a mark on the bench
             dx, dy = r.axis.x - best.axis.x, r.axis.y - best.axis.y
             level = dy - np.tan(np.radians(best.axis.angle)) * dx
             if abs(level) <= 0.6 * height + 0.05 * abs(dx):
@@ -1098,8 +1118,8 @@ def judge(frame: np.ndarray, taught: dict, area, roi=None,
                 best.reasons.append("extra stripes further along the cable")
             else:
                 best.status = UNSURE
-                best.reasons.append("another cable with the same stripes is in the cable ROI - "
-                                    "clear the fixture, or draw the ROI clear of it")
+                best.reasons.insert(0, "another cable with the same stripes is in the cable ROI - "
+                                       "clear the fixture, or draw the ROI clear of it")
             break
     if best.status == PASS and roi is None and _on_another_cable(view, taught, best.axis):
         # Whole and right, but a spare must not pass for a part without stripes

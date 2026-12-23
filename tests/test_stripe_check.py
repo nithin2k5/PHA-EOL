@@ -396,6 +396,38 @@ class StripeCheckTests(unittest.TestCase):
                     white = shot(colours=["green", "white", "green"])
                     self.assertFalse(self.check.inspect("part", white).ok)
 
+    def test_thin_paint_is_still_the_taught_colour(self):
+        g = dict(area=dict(x=0, y=40, width=800, height=120),
+                 roi=dict(x=340, y=85, width=90, height=31), body="grey", colour="green", count=3)
+        good, bare = self.cut_by_glare(glare=60), self.cut_by_glare((), glare=60)
+        self.check.teach("part", good, [g])
+
+        def second_stripe(mix, gain=1.0):
+            frame = self.cut_by_glare(glare=60, seed=1).astype(np.float32)
+            part = np.s_[86:115, 379:394]
+            frame[part] = (frame[part] * (1 - mix) + bare[part].astype(np.float32) * mix) * gain
+            return np.clip(frame, 0, 255).astype(np.uint8)
+        for mix, gain in ((0.3, 1.0), (0.45, 1.0), (0.0, 0.65), (0.0, 1.25)):
+            result = self.check.inspect("part", second_stripe(mix, gain))
+            self.assertTrue(result.ok, (mix, gain, result.error))
+        self.assertEqual(self.check.inspect("part", bare).judgement, "NG")
+        for colour in ("yellow", "blue", "orange", "red", "white", "grey", "brown", "violet"):
+            frame = self.cut_by_glare(colours=["green", colour, "green"], glare=60, seed=1)
+            self.assertFalse(self.check.inspect("part", frame).ok, colour)
+
+    def test_close_colours_are_told_apart(self):
+        close = (("red", "orange"), ("orange", "red"), ("orange", "yellow"), ("yellow", "orange"),
+                 ("orange", "brown"), ("yellow", "green"), ("blue", "violet"), ("yellow", "white"))
+        for taught, other in close:
+            with self.subTest(taught=taught, other=other):
+                self.check.teach("part", self.dark_slot(colours=[taught] * 3),
+                                 [self.slot_group(taught)])
+                same = self.check.inspect("part", self.dark_slot(colours=[taught] * 3, seed=1))
+                self.assertTrue(same.ok, same.error)
+                for colours in ([taught, other, taught], [other] * 3):
+                    bad = self.check.inspect("part", self.dark_slot(colours=colours, seed=1))
+                    self.assertFalse(bad.ok, bad.error)
+
     def test_every_stripe_painted_wrong(self):
         self.check.teach("part", self.dark_slot(), [self.slot_group()])
         for colour in ("green", "blue", "yellow"):

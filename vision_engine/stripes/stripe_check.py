@@ -528,6 +528,18 @@ def _keep_failed_teach(source, frames, groups, error) -> None:
         print(f"[STRIPES] could not keep the failed teach: {e}")
 
 
+def _keep_last_ng(source, part_number, frame, error) -> None:
+    """The last picture judged NG, in case the part was good."""
+    try:
+        os.makedirs(FAILED_READ_DIR, exist_ok=True)
+        cv2.imwrite(os.path.join(FAILED_READ_DIR, f"ng_{source}.png"), frame)
+        with open(os.path.join(FAILED_READ_DIR, f"ng_{source}.json"), "w", encoding="utf-8") as f:
+            json.dump({"time": datetime.now().isoformat(timespec="seconds"),
+                       "part_number": part_number, "error": error}, f, indent=2)
+    except Exception as e:
+        print(f"[STRIPES] could not keep the NG picture: {e}")
+
+
 def _learn(frame: np.ndarray, area, roi, colour: Optional[str]) -> dict:
     """bands.learn() for ROIs in the frame as captured."""
     line = None if colour is None else colour in _COLOURLESS
@@ -662,11 +674,28 @@ def teach(part_number: str, frames, groups: List[dict],
 
 # ── Inspection ──────────────────────────────────────────────────────────────
 
+def _colour_room(group: dict) -> dict:
+    """The group's taught values, allowing its paint as much difference as
+    the nearest other named colour leaves room for: green has plenty, while
+    red and orange lie close together and keep the narrow limits."""
+    taught, name = group["taught"], group["stripe_colour"]
+    if taught["line"]:
+        return taught
+    others = [r for r in _SHIPPED.all() if not r.achromatic and r.name != name]
+    own = float(hue_deg(taught["paint"]))
+    gaps = [abs((own - float(hue_deg(r.lab)) + 180.0) % 360.0 - 180.0) for r in others]
+    out = dict(taught, hue_tol=max(taught["hue_tol"], min(0.45 * min(gaps), 32.0)))
+    if min(gaps) > 30.0:
+        # Only colours of one hue, such as orange and brown, need lightness
+        out["light_tol"] = max(taught["light_tol"], 33.0)
+    return out
+
+
 def _judge(frame: np.ndarray, group: dict, roam: bool) -> bands.Reading:
     """One group in one frame. With `roam` its stripes may be anywhere along
     the cable ROI, otherwise only in the stripes ROI."""
     turned, area, roi = _turned(frame, group["roi"], group["inspection_region"])
-    return bands.judge(turned, group["taught"], area, None if roam else roi,
+    return bands.judge(turned, _colour_room(group), area, None if roam else roi,
                        _ANY_SHADE.get(group["stripe_colour"]))
 
 
@@ -913,6 +942,8 @@ def inspect(check: StripeCheck, part_number: str,
         saved = captures.save_raw(frame, check.capture_name, part_number)
         if saved:
             print(f"[STRIPES] {part_number}: frame saved to {saved}")
+    if judgement == "NG" and live:
+        _keep_last_ng(check.source, part_number, frame, "; ".join(failed))
     boxes = [b for r in results for b in r.stripe_boxes]
     found_box = (cv2.boundingRect(np.vstack(boxes).astype(np.int32)) if boxes else None)
     return StripeResult(
