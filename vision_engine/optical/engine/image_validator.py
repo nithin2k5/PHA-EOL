@@ -55,8 +55,14 @@ def silhouette_edge_width(prof) -> float:
     return float(np.median(w)) if w.size else float("nan")
 
 
-def check_quality(prof, cfg: DetectionSettings) -> QualityReport:
-    """Focus and exposure around the component axis."""
+# Over- or under-exposed share allowed where the taught cap was found
+TAUGHT_SATURATED_FRACTION = 0.5
+
+
+def check_quality(prof, cfg: DetectionSettings, taught: bool = False) -> QualityReport:
+    """Focus and exposure around the component axis. ``taught``: the taught
+    cap was found in the picture, so the light is good enough to see the part
+    by; what is over-exposed may well be the fixture beside it."""
     g = prof.strip_gray
     sat = float(np.mean((g >= 250) | (g <= 5)))
     ew = silhouette_edge_width(prof)
@@ -66,7 +72,7 @@ def check_quality(prof, cfg: DetectionSettings) -> QualityReport:
                           f"limit {cfg.max_edge_width_px:.1f} px). Check focus and part movement.")
     elif np.isfinite(ew) and ew > 0.75 * cfg.max_edge_width_px:
         rep.warnings.append(f"Image is slightly soft (edges {ew:.1f} px wide).")
-    if sat > cfg.max_saturated_fraction:
+    if sat > (TAUGHT_SATURATED_FRACTION if taught else cfg.max_saturated_fraction):
         rep.errors.append(f"{sat:.0%} of the component area is over- or under-exposed. "
                           "Adjust exposure or lighting.")
     elif sat > cfg.max_saturated_fraction / 2:

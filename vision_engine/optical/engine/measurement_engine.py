@@ -17,7 +17,7 @@ import numpy as np
 
 from .boundary_detector import compute_profiles
 from .calibration import CalibrationData, CalibrationError
-from .cap_detector import cap_from_match, detect_cap
+from .cap_detector import SURE_MATCH, cap_from_match, detect_cap
 from .cap_reference import CapReference, CapSearch
 from .component_detector import Axis, ComponentDetector, DetectionError
 from .config import AppSettings, ToleranceSettings
@@ -77,13 +77,22 @@ def classify(value: float | None, lo: float | None, hi: float | None) -> Status:
     return Status.PASS if lo <= value <= hi else Status.FAIL
 
 
+# How far across the cable from where it was taught a cap may lie, in cap
+# heights, when its match isn't sure. A block of the fixture can pass for a
+# cap where there is none, but lies beside the cap's place, not in it.
+CAP_PLACE_TOL = 0.75
+
+
 class MeasurementEngine:
-    def __init__(self, settings: AppSettings, calibration: CalibrationData, foam: dict | None = None):
+    def __init__(self, settings: AppSettings, calibration: CalibrationData, foam: dict | None = None,
+                 cap_place: dict | None = None):
         """``foam``: where the foam is, as taught: {"box": {x, y, width,
         height}} drawn around it in the image, or {"offsets": (to P2, to P3)}
         in px along the cable from the cap's tip. The foam is then the
-        candidate that lines up with it, and never another."""
+        candidate that lines up with it, and never another.
+        ``cap_place``: the box {x, y, width, height} the cap was taught in."""
         self.foam = foam
+        self.cap_place = cap_place
         self.settings = settings
         self.calibration = calibration
         self.cfg = settings.detection
@@ -143,13 +152,19 @@ class MeasurementEngine:
         matches.sort(key=lambda m: m.score, reverse=True)
         best = matches[0]
         res.details.update(cap_match_score=best.score, cap_match_corners=best.corners)
-        good = [m for m in matches if m.score >= cfg.cap_match_min]
+        good = [m for m in matches if m.score >= max(cfg.cap_match_min, m.least)]
         if not good:
             which = "the taught cap" if len(refs) == 1 else f"any of the {len(refs)} taught caps"
             raise DetectionError(
                 f"Cap not found: the best match to {which} is {best.score:.0%} "
-                f"(minimum {cfg.cap_match_min:.0%}). Check that the cap is inside the ROI and visible; "
+                f"(minimum {max(cfg.cap_match_min, best.least):.0%}). Check that the cap is inside the ROI and visible; "
                 "teach this cap (Calibration > Cap) if it is a new cap design or the camera or zoom changed.")
+        placed = [m for m in good if m.score >= SURE_MATCH or self._in_place(m)]
+        if not placed:
+            raise DetectionError(
+                f"Cap not found: what looks most like it ({best.score:.0%}) lies beside the cap's place in "
+                "the fixture. Check that the part has its cap and lies as it was taught.")
+        good = placed
         # Matches in order of score: the first from which a cap thicker than
         # the conduit and a foam after it can be measured. A taught cap of
         # another design (or zoom) can fit a foam end or a fixture well.
@@ -164,6 +179,19 @@ class MeasurementEngine:
                 res.details, res.warnings, res.axis, res.points = details, warnings, None, None
         raise last_err
 
+    def _in_place(self, match) -> bool:
+        """True if the match lies where the cap was taught, across the cable."""
+        box = self.cap_place
+        if not box:
+            return True
+        a = np.deg2rad(self.cfg.expected_angle_deg)
+        u, n = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+        size = np.array([box["width"], box["height"]], float)
+        # The end the cable goes into: a turned cap's tip lies elsewhere
+        tail = np.array([box["x"], box["y"]], float) + 0.5 * size + 0.5 * abs(float(size @ np.abs(u))) * u
+        height = abs(float(size @ np.abs(n)))
+        return abs(float((np.asarray(match.tail, float) - tail) @ n)) <= CAP_PLACE_TOL * height
+
     def _detect_with(self, prep, roi, res: InspectionResult, match) -> None:
         cfg = self.cfg
         ax = self.detector.find_axis(prep.enhanced, roi, None if match is None else (match.tip, match.tail))
@@ -171,7 +199,7 @@ class MeasurementEngine:
         res.axis = axis
         res.details.update(tilt_deg=ax.tilt_deg, axis_support=ax.support)
         prof = compute_profiles(prep.enhanced, prep.lab, axis, cfg, linear=prep.gray)
-        q = check_quality(prof, cfg)
+        q = check_quality(prof, cfg, taught=match is not None)
         res.details.update(edge_width_px=q.edge_width_px, saturated_fraction=q.saturated_fraction)
         res.warnings.extend(q.warnings)
         if q.errors:
@@ -226,7 +254,8 @@ class MeasurementEngine:
                                      "lies in the fixture as taught and the foam is in view.")
             if cand is None:
                 raise DetectionError("No foam found after the cap inside the region of interest.")
-            cap = cap_from_match(prof, s_tip, s_tail, cand.start, w_base, cfg, expected)
+            cap = cap_from_match(prof, s_tip, s_tail, cand.start, w_base, cfg, expected,
+                                 match.score)
         for c in ([] if match is not None else foam.candidates):
             try:
                 cap = detect_cap(prof, c.start, w_base, cfg, expected)
@@ -257,8 +286,13 @@ class MeasurementEngine:
         lo, hi = int(np.ceil(s1)), int(np.floor(s3))
         # Where the foam looks like foam it counts as visible, its outline hidden or not
         present = prof.present if cand.seen is None else prof.present | cand.seen
+        if match is not None:
+            present = present.copy()
+            present[max(0, lo):max(0, int(np.floor(s_tail)))] = True    # the cap, found by its look
         visible = float(present[lo:hi].mean()) if hi > lo else 0.0
-        if cap.hidden_fraction > cfg.max_occlusion_fraction:
+        # With the cap and the foam both found by their look, a cable hard to
+        # see between them moves neither end of what is measured
+        if taught is None and cap.hidden_fraction > cfg.max_occlusion_fraction:
             errors.append(f"{cap.hidden_fraction:.0%} of the cap section is hidden or has no contrast "
                           f"(limit {cfg.max_occlusion_fraction:.0%}): the part may be obstructed.")
         foam_vis = float(present[int(np.ceil(s2)):hi].mean()) if hi > s2 else 0.0
@@ -368,7 +402,14 @@ class MeasurementEngine:
                 res.errors.append(calib_err)
             else:
                 p1, p2, p3 = (res.points[k] for k in ("P1", "P2", "P3"))
-                res.cap_mm = self.calibration.distance_mm(p1, p2)
+                joint = res.axis.joint
+                if joint is not None and s[0] < joint.s < s[1]:
+                    # Along the cap, then along the cable: a cap turned at
+                    # its sleeve is no shorter for it
+                    at = tuple(res.axis.point(joint.s))
+                    res.cap_mm = self.calibration.distance_mm(p1, at) + self.calibration.distance_mm(at, p2)
+                else:
+                    res.cap_mm = self.calibration.distance_mm(p1, p2)
                 res.foam_mm = self.calibration.distance_mm(p2, p3)
         lim = res.limits
         if res.cap_mm is not None and not lim.is_configured():

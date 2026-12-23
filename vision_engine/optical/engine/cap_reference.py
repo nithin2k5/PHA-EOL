@@ -205,6 +205,14 @@ def outline_along(tensor, noise: float, angle_deg: float) -> np.ndarray:
 # itself, which would move the estimated tip; with a fixed camera the cap's
 # size hardly changes, so departures from the taught size must earn their keep.
 SIZE_PENALTY = 0.5
+# A coarse match below this, or one turned as far as was searched, is looked
+# for again: turned further (up to FAR_TURN times cap_max_turn_deg), and rolled
+# over about its own axis, which mirrors its outline.
+POOR_MATCH = 0.7
+FAR_TURN = 1.6
+# The more places and ways are tried, the better a match some fixture edge
+# gives by chance: one found only by looking again must be this good.
+FAR_MATCH_MIN = 0.7
 
 
 @dataclass
@@ -215,6 +223,7 @@ class CapMatch:
     angle_deg: float  # rotation relative to the taught reference
     scale: float  # size relative to the taught reference
     corners: np.ndarray  # 4x2 outline of the matched cap, for display
+    least: float = 0.0  # score it needs to count, if more than cap_match_min
 
 
 def _rotate(img: np.ndarray, angle: float, centre) -> tuple[np.ndarray, np.ndarray]:
@@ -381,14 +390,27 @@ class CapSearch:
         n_sc = max(1, int(round(2 * rng / 0.1)) + 1)
         scales = np.linspace(1 - rng, 1 + rng, n_sc) if rng > 0 else np.array([1.0])
         angles = np.arange(-tilt, tilt + 1e-9, 2.0)
-        best = (-9.0, 0.0, 1.0, (0, 0), -2.0, None)
-        for a in angles:
-            rot, inv = self._rotated_small(kind, f, a)
-            for sc in scales:
-                score, loc = _best(rot, _resize(tmpl0, f * sc), COARSE_WEIGHTS)
-                if score - SIZE_PENALTY * abs(sc - 1) > best[0]:
-                    best = (score - SIZE_PENALTY * abs(sc - 1), a, sc, loc, score, inv)
-        _, a, sc, loc, score, inv = best
+
+        def coarse(tmpl, turns, best):
+            for a in turns:
+                rot, inv = self._rotated_small(kind, f, a)
+                for sc in scales:
+                    score, loc = _best(rot, _resize(tmpl, f * sc), COARSE_WEIGHTS)
+                    if score - SIZE_PENALTY * abs(sc - 1) > best[0]:
+                        best = (score - SIZE_PENALTY * abs(sc - 1), a, sc, loc, score, inv, tmpl)
+            return best
+
+        first = best = coarse(tmpl0, angles, (-9.0, 0.0, 1.0, (0, 0), -2.0, None, tmpl0))
+        if best[4] < POOR_MATCH or abs(best[1]) > tilt - 2.0:
+            far = np.arange(tilt + 1.0, FAR_TURN * tilt + 1e-9, 2.0)
+            best = coarse(tmpl0, np.concatenate([-far[::-1], far]), best)
+            tilt = max(tilt, abs(best[1]))
+        if best[4] < POOR_MATCH and kind == "outline":
+            across = abs(math.cos(math.radians(cfg.expected_angle_deg))) > 0.5
+            rolled = np.ascontiguousarray(tmpl0[::-1] if across else tmpl0[:, ::-1])
+            best = coarse(rolled, angles, best)
+        least = 0.0 if best is first else FAR_MATCH_MIN
+        _, a, sc, loc, score, inv, tmpl0 = best
         if score < 0:
             raise DetectionError("Cap not found in the region of interest.")
         # matched centre back in (unrotated) full-resolution crop coordinates
@@ -436,7 +458,7 @@ class CapSearch:
         tip, tail = back(mid - 0.5 * L * u), back(mid + 0.5 * L * u)
         corners = np.array([back(p) for p in ((l2[0], l2[1]), (l2[0] + w2, l2[1]),
                                               (l2[0] + w2, l2[1] + h2), (l2[0], l2[1] + h2))])
-        return CapMatch(float(max(score, 0.0)), tip, tail, float(a), float(sc), corners)
+        return CapMatch(float(max(score, 0.0)), tip, tail, float(a), float(sc), corners, least)
 
 
 def find_cap(image: np.ndarray, roi_px, ref: CapReference, cfg: DetectionSettings) -> CapMatch:

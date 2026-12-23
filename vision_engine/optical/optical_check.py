@@ -24,7 +24,8 @@ Methodology:
     cap starting exactly at its tip, says which end the cap is at, and types
     A's and B's limits from the drawing. The cap's picture is kept with the
     part: on the line the cap is found by its shape, so the same cap design
-    in another colour is found too. A box drawn round the foam is kept too,
+    in another colour is found too. It may be turned at its sleeve: A is then
+    measured along the cap and on along the cable. A box drawn round the foam is kept too,
     as distances from the cap's tip, with how the foam looked in it.
   - Inspect: a few camera frames are averaged and measured in the inspection
     area. The foam is found by its look in the taught box, moved with the
@@ -138,7 +139,9 @@ class OpticalResult:
                 _label(out, label, (pa + pb) / 2 - n * 10 * unit, font, colour, max(1, thick - 1))
         marker = _GREEN if ins.accepted else _ORANGE
         for p in pts.values():
-            cv2.line(out, _pt(p - n * half), _pt(p + n * half), marker, thick, cv2.LINE_AA)
+            # Square to the part there: a cap may be turned from its cable
+            m = ins.axis.normal(ins.axis.project(p)[0])
+            cv2.line(out, _pt(p - m * half), _pt(p + m * half), marker, thick, cv2.LINE_AA)
         return out
 
     def draw_full(self) -> Optional[np.ndarray]:
@@ -387,14 +390,17 @@ class OpticalCheck:
     # ── Measuring ───────────────────────────────────────────────────────────
 
     def measure(self, frames, roi: dict, side: str, cap: dict, limits: Optional[dict] = None,
-                part_number: str = "", foam: Optional[dict] = None) -> OpticalResult:
+                part_number: str = "", foam: Optional[dict] = None,
+                cap_place: Optional[dict] = None) -> OpticalResult:
         """Measure `frames` (averaged) in the inspection area `roi` with the
         taught cap `cap` (a library entry), judged against `limits`; without
-        limits the lengths are measured but not judged."""
+        limits the lengths are measured but not judged. `cap_place`: the
+        box the cap was taught in, for a part on the line."""
         with _ENGINE_LOCK:
-            return self._measure(frames, roi, side, cap, limits, part_number, foam)
+            return self._measure(frames, roi, side, cap, limits, part_number, foam, cap_place)
 
-    def _measure(self, frames, roi, side, cap, limits, part_number, foam=None) -> OpticalResult:
+    def _measure(self, frames, roi, side, cap, limits, part_number, foam=None,
+                 cap_place=None) -> OpticalResult:
         start = time.time()
 
         def _error(msg: str, frame=None, inspection=None) -> OpticalResult:
@@ -435,7 +441,7 @@ class OpticalCheck:
             t.cap_min_mm, t.foam_min_mm = 0.0, 0.0
             t.cap_max_mm = t.foam_max_mm = 1e9
         try:
-            res = MeasurementEngine(settings, cal, foam).inspect(frame, self.source)
+            res = MeasurementEngine(settings, cal, foam, cap_place).inspect(frame, self.source)
         except Exception as e:      # the engine never should: a fault is an ERROR, not a crash
             return _error("Measurement failed: %s" % e, frame)
 
@@ -559,7 +565,8 @@ class OpticalCheck:
                           f"{fw}x{fh}.", frames)
 
         result = self.measure(frames, model["roi"], model["cap_side"], model["cap"],
-                              model["limits"], part_number, foam=line_foam(model))
+                              model["limits"], part_number, foam=line_foam(model),
+                              cap_place=model.get("cap_box"))
         result.processing_time_ms = int((time.time() - start) * 1000)
         print(f"[OPTICAL] {part_number}: {result.judgement} "
               f"({result.seen or result.error}, {result.processing_time_ms} ms)")

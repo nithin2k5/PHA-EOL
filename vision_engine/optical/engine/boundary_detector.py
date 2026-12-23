@@ -46,6 +46,7 @@ class AxialProfiles:
     # strip_linear sampled on the straight axis, without the traced bend:
     # where the part's outline is hidden the traced line can stray off it
     strip_straight: np.ndarray | None = None
+    straight_half: int = 0  # its rows either side of the axis
 
     @property
     def length(self) -> int:
@@ -208,6 +209,11 @@ def step_contrast(signal: np.ndarray, pos: float, width: int, rising: bool) -> f
     return float(np.clip((hi - lo) / (abs(hi) + abs(lo) + 1e-6), 0, 1))
 
 
+# Rows more that the straight strip takes in either side: a bent cable's foam
+# lies that much off the straight line, and not the same on every part
+STRAIGHT_EXTRA = 16
+
+
 def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: DetectionSettings,
                      linear: np.ndarray | None = None) -> AxialProfiles:
     """``gray`` is the enhanced image used for detection; ``linear`` the plain
@@ -217,12 +223,16 @@ def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: Detecti
     radii = np.arange(cfg.min_half_width_px, cfg.max_half_width_px + 1)
     half = int(cfg.max_half_width_px + d_max + 3)
     bend = axis.bend
-    strip = sample_strip(gray, axis.origin, axis.u, axis.n, axis.length, -half, half, bend=bend)
-    lab_strip = sample_strip(lab, axis.origin, axis.u, axis.n, axis.length, -half, half, bend=bend)
+    strip = sample_strip(gray, axis.origin, axis.u, axis.n, axis.length, -half, half, bend=bend,
+                         joint=axis.joint)
+    lab_strip = sample_strip(lab, axis.origin, axis.u, axis.n, axis.length, -half, half, bend=bend,
+                             joint=axis.joint)
     lin_strip = strip if linear is None else sample_strip(linear, axis.origin, axis.u, axis.n, axis.length,
-                                                          -half, half, bend=bend)
-    straight = lin_strip if bend is None else sample_strip(
-        gray if linear is None else linear, axis.origin, axis.u, axis.n, axis.length, -half, half)
+                                                          -half, half, bend=bend, joint=axis.joint)
+    straight_half = half + STRAIGHT_EXTRA
+    straight = sample_strip(
+        gray if linear is None else linear, axis.origin, axis.u, axis.n, axis.length,
+        -straight_half, straight_half, joint=axis.joint)
     gy = vertical_gradient(strip, 0.8)
     thr = edge_threshold(gy, cfg.sensitivity)
     c0 = half
@@ -296,4 +306,5 @@ def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: Detecti
         half_height=half,
         core_lightness=core_l,
         strip_straight=straight,
+        straight_half=straight_half,
     )

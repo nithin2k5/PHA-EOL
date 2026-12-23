@@ -133,10 +133,19 @@ def detect_cap(p: AxialProfiles, foam_start: float, w_base: float, cfg: Detectio
 
 # Least part of a taught-cap match that must be thicker than the conduit.
 MIN_THICK_FRACTION = 0.2
+# A match this good is the cap, whether or not its outline can be measured
+# (against a dark slot, or a little out of focus, it can't); what isn't a cap
+# matches well below this.
+SURE_MATCH = 0.8
+# Strength of the change at the cap's end face, over what is usual along the
+# cable, that counts as plainly seen, and the contrast it is then worth.
+CLEAR_FACE = 3.0
+CLEAR_FACE_CONTRAST = 0.6
 
 
 def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: float, w_base: float,
-                   cfg: DetectionSettings, expected_px: tuple[float, float] | None = None) -> CapDetection:
+                   cfg: DetectionSettings, expected_px: tuple[float, float] | None = None,
+                   score: float = 0.0) -> CapDetection:
     """P1 from a taught-cap match: refine the tip on its end face."""
     if s_tail > s_tip:
         lo_s, hi_s = s_tip, s_tail
@@ -156,18 +165,22 @@ def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: fl
     # can be lost and measure thinner).
     min_ratio = 0.5 * (1.0 + cfg.cap_width_ratio)
     thick = hw[a:b][sel] >= min_ratio * w_base
-    if not sel.any() or thick.mean() < MIN_THICK_FRACTION:
+    if score < SURE_MATCH and (not sel.any() or thick.mean() < MIN_THICK_FRACTION):
         raise DetectionError("Cap not found: the section that best matches the taught cap is no thicker "
                              "than the conduit. Check that the cap is inside the ROI and visible.")
-    r_cap = float(np.median(hw[a:b][sel][thick]))
+    r_cap = float(np.median(hw[a:b][sel][thick])) if thick.any() else cfg.cap_width_ratio * w_base
     win = max(3, int(round(0.5 * w_base)))  # the match already places the tip within a few px
-    start, _ = refine_end_face(p, s_tip, 0.0, r_cap, win)
+    start, face = refine_end_face(p, s_tip, 0.0, r_cap, win)
     body = ok & (hw >= cfg.body_width_ratio * w_base)
     body_signal = smooth(np.where(body, hw, 0.0), 3)
     contrast = step_contrast(body_signal, start, max(4, int(round(3 * w_base))), rising=True)
+    # The fixture beside the wire can measure as thick as the cap, and no
+    # step in width is left at the tip; its end face is seen all the same
+    contrast = max(contrast, CLEAR_FACE_CONTRAST * float(np.clip((face - 1.0) / (CLEAR_FACE - 1.0), 0, 1)))
     end = int(np.floor(foam_start))
-    lo_i = int(np.ceil(start))
-    hidden = float(1.0 - p.present[lo_i:end].mean()) if end > lo_i else 1.0
+    # The cap itself has been seen: only the cable after it can be hidden
+    lo_i = max(int(np.ceil(start)), b)
+    hidden = float((~p.present[lo_i:end]).sum()) / max(1.0, end - start) if end > lo_i else 0.0
     plausible = None
     if expected_px is not None:
         plausible = expected_px[0] <= foam_start - start <= expected_px[1]

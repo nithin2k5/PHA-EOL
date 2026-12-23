@@ -1,0 +1,144 @@
+"""The optical measurement on drawn cables: run with
+python -m unittest tests.test_optical_check"""
+import contextlib
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from vision_engine.optical import optical_check                     # noqa: E402
+
+W, H = 1000, 300
+TIP, SLEEVE = (150.0, 150.0), (270.0, 150.0)    # the cap's two ends
+FOAM = (600, 780)
+MM_PER_PX = 0.1
+A_MM, B_MM = 45.0, 18.0
+ROI = dict(x=60, y=70, width=880, height=160)
+CAP_BOX = dict(x=150, y=130, width=121, height=41)
+FOAM_BOX = dict(x=592, y=114, width=196, height=72)
+LIMITS = dict(a_min=A_MM - 1, a_max=A_MM + 1, b_min=B_MM - 1, b_max=B_MM + 1)
+# Quarter turns of the picture that put the cap at each side
+SIDES = {"left": None, "top": cv2.ROTATE_90_CLOCKWISE, "right": cv2.ROTATE_180,
+         "bottom": cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
+def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0, seed=0):
+    """A grey cable with a cap turned `turn` degrees at its sleeve, in a
+    fixture with bright blocks either side of the cap, and a foam."""
+    rng = np.random.default_rng(seed)
+    img = np.full((H, W, 3), (120, 128, 132), np.float32)
+    img += cv2.GaussianBlur(rng.normal(0, 40, (H, W, 1)).astype(np.float32), (0, 0), 4)[..., None]
+    if blocks:
+        img[:, 40:150] = 16
+        img[75:225, 150:300] = 16
+        img[75:118, 155:290] = img[182:225, 155:290] = 215
+    cv2.line(img, (60, 150), (170, 150), (190, 190, 190), 3)                       # wire
+    cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 140), (W, 160), (95, 80, 75), -1)     # cable
+    cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 146), (W, 149), (150, 135, 130), -1)
+    if foam:
+        texture = 45 + rng.normal(0, 14, (52, FOAM[1] - FOAM[0], 1))
+        img[124:176, FOAM[0]:FOAM[1]] = texture
+    if cap is not None:
+        layer, mask = np.zeros_like(img), np.zeros((H, W), np.float32)
+        x0, x1 = int(TIP[0]), int(SLEEVE[0])
+        for a, b, r in ((x0, x0 + 24, 19), (x0 + 24, x0 + 34, 13), (x0 + 34, x0 + 50, 19),
+                        (x0 + 50, x1, 16)):
+            for y in range(150 - r, 150 + r + 1):
+                shade = 0.55 + 0.75 * np.sqrt(max(0.0, 1 - ((y - 146) / (r + 5.0)) ** 2))
+                layer[y, a:b] = np.array(cap, np.float32) * shade
+            mask[150 - r:150 + r + 1, a:b] = 1
+        m = cv2.getRotationMatrix2D(SLEEVE, turn, 1.0)
+        m[0, 2] -= out
+        layer = cv2.warpAffine(cv2.dilate(layer, np.ones((3, 3))) * (mask[..., None] == 0)
+                               + layer * mask[..., None], m, (W, H))
+        mask = cv2.warpAffine(mask, m, (W, H))[..., None]
+        img = img * (1 - mask) + layer * mask
+    img = cv2.GaussianBlur(img, (0, 0), 0.8) * gain + rng.normal(0, 2, img.shape)
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def rotated_box(box, code):
+    x, y, w, h = box["x"], box["y"], box["width"], box["height"]
+    if code == cv2.ROTATE_90_CLOCKWISE:
+        x, y, w, h = H - y - h, x, h, w
+    elif code == cv2.ROTATE_180:
+        x, y = W - x - w, H - y - h
+    elif code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+        x, y, w, h = y, W - x - w, h, w
+    return dict(x=x, y=y, width=w, height=h)
+
+
+class OpticalCheckTest(unittest.TestCase):
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        root = optical_check._MODELS_ROOT
+        optical_check._MODELS_ROOT = self.dir
+        self.addCleanup(setattr, optical_check, "_MODELS_ROOT", root)
+        self.code = None
+
+    def teach(self, side="left"):
+        self.code = SIDES[side]
+        self.check = optical_check.OpticalCheck("cam1")
+        frame = self.turned_picture(scene())
+        self.check.save_scale(frame, None, "points", 20.0, points=[(20, 20), (220, 20)])
+        boxes = [rotated_box(b, self.code) for b in (ROI, CAP_BOX, FOAM_BOX)]
+        _, result = self.check.teach("part", [frame], boxes[0], boxes[1], side, LIMITS, boxes[2])
+        self.assertTrue(result.ok, result.error)
+
+    def turned_picture(self, frame):
+        return frame if self.code is None else cv2.rotate(frame, self.code).copy()
+
+    def inspect(self, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return self.check.inspect("part", self.turned_picture(scene(seed=3, **kw)))
+
+    def assert_good(self, result, what):
+        self.assertTrue(result.ok, (what, result.error))
+        self.assertAlmostEqual(result.a_mm, A_MM, delta=0.5, msg=str(what))
+        self.assertAlmostEqual(result.b_mm, B_MM, delta=0.5, msg=str(what))
+        self.assertEqual(result.draw().shape, result.frame.shape)
+        self.assertEqual(result.draw_full().shape, result.frame.shape)
+
+    def test_turned_cap_measures_the_same(self):
+        self.teach()
+        for turn in (0, 2, -2, 4, -4, 7, -7, 11, -11, 15, -15):
+            self.assert_good(self.inspect(turn=turn), turn)
+
+    def test_turned_cap_at_every_side(self):
+        for side in ("top", "right", "bottom"):
+            self.teach(side)
+            for turn in (0, 6, -9):
+                self.assert_good(self.inspect(turn=turn), (side, turn))
+
+    def test_turned_cap_in_other_light_and_colour(self):
+        self.teach()
+        for kw in (dict(gain=0.6), dict(gain=1.35), dict(cap=(60, 160, 80)), dict(cap=(70, 200, 230))):
+            for turn in (0, 6, -6):
+                self.assert_good(self.inspect(turn=turn, **kw), (kw, turn))
+
+    def test_cap_further_out_is_measured_longer(self):
+        self.teach()
+        for turn in (0, 6):
+            result = self.inspect(turn=turn, out=20)
+            self.assertEqual(result.judgement, "NG", result.error)
+            self.assertAlmostEqual(result.a_mm, A_MM + 20 * MM_PER_PX, delta=0.5)
+
+    def test_no_cap_and_no_foam_are_never_ok(self):
+        self.teach()
+        for kw in (dict(cap=None), dict(cap=None, gain=0.6), dict(cap=None, gain=1.3),
+                   dict(cap=None, blocks=False),
+                   dict(foam=False), dict(foam=False, turn=6)):
+            self.assertFalse(self.inspect(**kw).ok, kw)
+
+
+if __name__ == "__main__":
+    unittest.main()

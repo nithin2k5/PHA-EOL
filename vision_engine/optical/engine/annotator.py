@@ -71,7 +71,9 @@ def annotate(result: InspectionResult, show_roi: bool = True) -> np.ndarray:
                 mid = (pa + pb) / 2 - n * 10 * unit
                 _label(img, f"{name} = {_fmt(mm, px)}", mid, fscale, col, max(1, thick - 1))
         for k, p in P.items():
-            a, b = p - n * L, p + n * L
+            # Square to the part there: a cap may be turned from its cable
+            m = n if axis is None else axis.normal(axis.project(p)[0])
+            a, b = p - m * L, p + m * L
             cv2.line(img, _pt(a), _pt(b), marker, thick, cv2.LINE_AA)
             cv2.circle(img, _pt(p), max(3, int(3 * unit)), marker, -1, cv2.LINE_AA)
             _label(img, k, b + n * 14 * unit, fscale * 0.9, marker, max(1, thick - 1))

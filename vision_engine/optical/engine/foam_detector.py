@@ -22,7 +22,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .boundary_detector import (AxialProfiles, _face_peak, close_gaps, fill_gaps, nan_median_filter,
+from .boundary_detector import (STRAIGHT_EXTRA, AxialProfiles, _face_peak, close_gaps, fill_gaps, nan_median_filter,
                                 refine_end_face, refine_step, remove_short, runs, smooth, step_contrast)
 from .component_detector import DetectionError
 from .config import DetectionSettings
@@ -545,6 +545,11 @@ BOX_LOOK_PLAIN = 6.0
 # A foam found differs from the taught foam's thickness by at most this
 # fraction, and from its look as _looks_taught allows
 TAUGHT_HALF_TOL = 0.2
+# Places across the cable tried for the taught foam
+MAX_OUTLINES = 8
+# How far the foam's centre may lie off its middle's at either end, as a share
+# of its half-thickness
+STRAIGHT_TOL = 0.5
 TAUGHT_LIGHT = 2.0
 TAUGHT_SHADE_TOL = 0.2
 # Grey levels added to both before comparing them, so a dark foam's look
@@ -567,29 +572,39 @@ OUTLINE_OVER_TEXTURE = 1.5
 
 
 def _outline_in_box(strip: np.ndarray, c0: int, a: int, b: int, t0: float,
-                    t1: float) -> tuple[float, float] | None:
+                    t1: float, taught_half: float | None = None) -> list[tuple[float, float]]:
     """(centre t, half-thickness) of the foam across the box, from its top
-    and bottom outlines along the box's middle columns ``a``..``b``; None
-    when two aren't seen. The outlines are the two strongest edges across
+    and bottom outlines along the box's middle columns ``a``..``b``; the
+    clearest first, none when two aren't seen. With ``taught_half`` only
+    outlines as far apart as the taught foam's, looked for further off the
+    box: the box is kept from the cable's straight line, and where that runs
+    depends on how the cable happens to bend. The outlines are the two strongest edges across
     the cable at least half the box's height apart, in the box or a little
     past it: the box is drawn round the foam, if not exactly."""
     n_rows = strip.shape[0]
     gy = np.abs(cv2.Sobel(cv2.GaussianBlur(strip[:, a:b], (0, 0), 1.0), cv2.CV_32F, 0, 1, ksize=3) / 8.0)
     g = np.median(gy, axis=1)
-    pad = 0.15 * (t1 - t0)
+    pad = 0.15 * (t1 - t0) if not taught_half else max(0.15 * (t1 - t0), STRAIGHT_EXTRA)
     r0 = max(1, int(np.floor(c0 + t0 - pad)))
     r1 = min(n_rows - 2, int(np.ceil(c0 + t1 + pad)))
     peaks = [r for r in range(r0, r1 + 1) if g[r] >= g[r - 1] and g[r] >= g[r + 1]]
     apart = 0.5 * (t1 - t0)
-    pairs = [(min(g[i], g[j]), i, j) for i in peaks for j in peaks if j - i >= apart]
-    if not pairs:
-        return None
-    strength, i, j = max(pairs)
+    pairs = [(min(g[i], g[j]), i, j) for i in peaks for j in peaks if j - i >= apart
+             and (not taught_half or abs(0.5 * (j - i) / taught_half - 1.0) <= TAUGHT_HALF_TOL)]
     # Each a clear edge, above the foam's own texture and shading and what
     # lies either side of it
-    if strength < OUTLINE_OVER_TEXTURE * float(np.median(g[r0:r1 + 1])):
-        return None
-    return 0.5 * (i + j) - c0, 0.5 * (j - i)
+    least = OUTLINE_OVER_TEXTURE * float(np.median(g[r0:r1 + 1]))
+    pairs = sorted((p for p in pairs if p[0] >= least), reverse=True)
+    outlines = [(0.5 * (i + j) - c0, 0.5 * (j - i)) for _, i, j in pairs]
+    if not taught_half:
+        return outlines[:1]
+    # One for each place across the cable, the nearest to the taught foam's
+    # thickness: a slot's edges make many pairs hardly apart
+    places: list[tuple[float, float]] = []
+    for c, half in sorted(outlines, key=lambda o: abs(o[1] - taught_half)):
+        if all(abs(c - q) > 0.15 * taught_half for q, _ in places):
+            places.append((c, half))
+    return places[:MAX_OUTLINES]
 
 
 def _looks_taught(look: np.ndarray, taught: list) -> bool:
@@ -634,18 +649,28 @@ def foam_in_box(p: AxialProfiles, box: tuple[float, float, float, float], w_base
     if strip is None:
         return None
     lo, hi, t0, t1 = box
-    n_rows, n = strip.shape
     a, b = int(np.ceil(lo + 0.25 * (hi - lo))), int(np.floor(hi - 0.25 * (hi - lo)))
     if b - a < 5:
         return None
-    outline = _outline_in_box(strip, p.half_height, a, b, t0, t1)
-    if outline is None:
-        return None
+    for outline in _outline_in_box(strip, p.straight_half, a, b, t0, t1, (taught or {}).get("half")):
+        found = _foam_in_outline(p, box, outline, a, b, w_base, cfg, taught)
+        if found is not None:
+            return found
+    return None
+
+
+def _foam_in_outline(p: AxialProfiles, box, outline: tuple[float, float], a: int, b: int, w_base: float,
+                     cfg: DetectionSettings, taught: dict | None) -> FoamCandidate | None:
+    """foam_in_box, for the foam's outline across the box (its centre and
+    half-thickness) along the box's middle columns ``a``..``b``."""
+    strip = p.strip_straight
+    n_rows, n = strip.shape
+    lo, hi = box[:2]
     centre, half = outline
     # Rows well inside its outline, the same on every part whatever lies
     # behind the foam
     h = max(2, int(BOX_LOOK_BAND * half))
-    rc = int(round(p.half_height + centre))
+    rc = int(round(p.straight_half + centre))
     k0 = 0
 
     def look(k):
@@ -670,8 +695,6 @@ def foam_in_box(p: AxialProfiles, box: tuple[float, float, float, float], w_base
             d = np.minimum(d, np.abs(v - ref[:, None]).max(axis=0))
         return nan_median_filter(d, 5)
 
-    if taught and taught.get("half") and abs(half / float(taught["half"]) - 1.0) > TAUGHT_HALF_TOL:
-        return None     # not as thick as the taught foam
     reach = max(4, int(round(half)))
     diff = unlike(slice(a, b))
     own = float(np.median(diff[a:b]))
@@ -763,6 +786,15 @@ def foam_in_box(p: AxialProfiles, box: tuple[float, float, float, float], w_base
         return None
     if end - start < cfg.min_segment_px:
         return None
+    if taught and taught.get("half"):
+        # A straight cylinder: its outline is as thick and as high at both
+        # ends as in the middle. A patch of the bench that looks like foam
+        # isn't, nor is the foam's edge where the cable lies too steeply
+        third = max(5, int(round(0.3 * (end - start))))
+        for i0 in (int(np.ceil(start)), int(np.floor(end)) - third):
+            if not any(abs(c - centre) <= STRAIGHT_TOL * half for c, _ in _outline_in_box(
+                    strip, p.straight_half, i0, i0 + third, centre - half, centre + half, half)):
+                return None
     seen = np.zeros(n, bool)
     seen[max(0, int(np.floor(start))): min(n, int(np.ceil(end)) + 1)] = True
     sig = smooth(seen.astype(float), 3)

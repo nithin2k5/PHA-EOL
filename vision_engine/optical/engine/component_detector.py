@@ -11,6 +11,11 @@ A cable is rarely perfectly straight. Within ``max_bend_px`` of that line the
 actual centre line is then traced (a smooth path through the edge-pair
 scores), and the axis carries it as a per-position offset ("bend"): points,
 profiles and projections all follow the part, not the chord.
+
+A cap needn't lie in line with its cable either: it can turn at its sleeve,
+where the cable goes into it. The cable's line is then found from the cable
+alone, and from the sleeve outwards the axis runs along the located cap (its
+"joint"), so the cap is measured straight whichever way it points.
 """
 from __future__ import annotations
 
@@ -28,11 +33,24 @@ class DetectionError(Exception):
 
 
 @dataclass
+class Joint:
+    """Where the axis turns from the cable's direction to the cap's."""
+    s: float  # position along the axis: the cap lies before it
+    point: np.ndarray  # image point of the cap's centre line there
+    u: np.ndarray  # unit vector along the cap, from its tip towards the cable
+
+    @property
+    def n(self) -> np.ndarray:
+        return np.array([-self.u[1], self.u[0]])
+
+
+@dataclass
 class Axis:
     origin: np.ndarray  # image point at s = 0
     u: np.ndarray  # unit vector along the axis, from cap towards foam
     length: float  # usable length in px (s in [0, length])
     bend: np.ndarray | None = None  # centre-line offset along n at s = 0, 1, 2, ... (None = straight)
+    joint: Joint | None = None  # the cap's own direction (None = in line with the cable)
 
     def offset(self, s):
         if self.bend is None:
@@ -47,18 +65,30 @@ class Axis:
     def angle_deg(self) -> float:
         return math.degrees(math.atan2(self.u[1], self.u[0]))
 
+    def normal(self, s: float) -> np.ndarray:
+        """Unit vector across the part at ``s``."""
+        return self.joint.n if self.joint is not None and s < self.joint.s else self.n
+
     def point(self, s: float, t: float = 0.0) -> np.ndarray:
+        if self.joint is not None and s < self.joint.s:
+            return self.joint.point + (s - self.joint.s) * self.joint.u + t * self.joint.n
         return self.origin + s * self.u + (t + float(self.offset(s))) * self.n
 
     def project(self, p) -> tuple[float, float]:
         d = np.asarray(p, float) - self.origin
         s = float(d @ self.u)
+        if self.joint is not None and s < self.joint.s:
+            d = np.asarray(p, float) - self.joint.point
+            along = float(d @ self.joint.u)
+            return self.joint.s + min(along, 0.0), float(d @ self.joint.n)
         return s, float(d @ self.n) - float(self.offset(s))
 
 
 def sample_strip(image: np.ndarray, origin, u, n, length: float, t_min: float, t_max: float,
-                 interp: int = cv2.INTER_LINEAR, bend: np.ndarray | None = None) -> np.ndarray:
-    """Resample ``image`` on the grid origin + s*u + (t + bend(s))*n (rows = t, columns = s)."""
+                 interp: int = cv2.INTER_LINEAR, bend: np.ndarray | None = None,
+                 joint: Joint | None = None) -> np.ndarray:
+    """Resample ``image`` on the grid origin + s*u + (t + bend(s))*n (rows = t, columns = s);
+    before ``joint``, along the cap instead."""
     s = np.arange(0.0, max(1.0, length), 1.0, dtype=np.float32)
     t = np.arange(t_min, t_max + 1e-6, 1.0, dtype=np.float32)
     S, T = np.meshgrid(s, t)
@@ -66,6 +96,11 @@ def sample_strip(image: np.ndarray, origin, u, n, length: float, t_min: float, t
         T = T + np.interp(s, np.arange(len(bend), dtype=float), bend).astype(np.float32)[None, :]
     mx = (origin[0] + S * u[0] + T * n[0]).astype(np.float32)
     my = (origin[1] + S * u[1] + T * n[1]).astype(np.float32)
+    cap = 0 if joint is None else int(np.clip(np.ceil(joint.s), 0, len(s)))
+    if cap:
+        S, T = np.meshgrid(s[:cap] - np.float32(joint.s), t)
+        mx[:, :cap] = joint.point[0] + S * joint.u[0] + T * joint.n[0]
+        my[:, :cap] = joint.point[1] + S * joint.u[1] + T * joint.n[1]
     src = image.astype(np.float32) if image.dtype != np.float32 else image
     return cv2.remap(src, mx, my, interp, borderMode=cv2.BORDER_REFLECT)
 
@@ -169,8 +204,9 @@ class ComponentDetector:
         self.cfg = settings
 
     def find_axis(self, gray: np.ndarray, roi_px: tuple[int, int, int, int], anchor=None) -> AxisResult:
-        """``anchor``: optional (tip, tail) image points of a located cap; the
-        traced centre line is made to pass through it."""
+        """``anchor``: optional (tip, tail) image points of a located cap. The
+        cable's line is made to pass through its tail, where the cable goes
+        into it, and the axis runs along the cap from there to its tip."""
         cfg = self.cfg
         x0, y0, x1, y1 = roi_px
         if x1 - x0 < 20 or y1 - y0 < 10:
@@ -204,9 +240,12 @@ class ComponentDetector:
         through = None
         if anchor is not None:
             # A located cap: in a busy frame the strongest straight line may be
-            # another cable or a fixture edge, so consider only lines through the cap.
-            mid = (np.asarray(anchor[0], float) + np.asarray(anchor[1], float)) / 2.0 - origin0
-            through = (float(mid @ u0) * f, float(mid @ n0 - t_min) * f, max(2.0, cfg.max_center_offset_px * f))
+            # another cable or a fixture edge, so consider only lines through the cap's
+            # tail. Not through its middle: the cap may be turned.
+            end = np.asarray(anchor[1], float) - origin0
+            through = (float(end @ u0) * f, float(end @ n0 - t_min) * f, max(2.0, cfg.max_center_offset_px * f))
+            # Only the cable past it has a say in the cable's direction
+            sat[:, :int(np.clip(through[0], 0, w - 1))] = 0.0
         best = _best_line(csum, np.arange(-search, search + 1e-9, 1.0), xc, through)
         fine = np.arange(best[1] - 1.0, best[1] + 1.0 + 1e-9, 0.125)
         best = max(best, _best_line(csum, fine, xc, through))
@@ -218,7 +257,7 @@ class ComponentDetector:
         # per-column centre near the coarse line, then robust fit
         win = 2
         cols, cents, wts = [], [], []
-        for x in range(w):
+        for x in range(0 if through is None else int(np.clip(through[0], 0, w - 1)), w):
             yc = int(round(line_y[x]))
             lo, hi = max(0, yc - win), min(h, yc + win + 1)
             if hi <= lo:
@@ -238,6 +277,10 @@ class ComponentDetector:
 
         # --- refinement at full resolution around the coarse axis
         axis, support = self._refine(gray, axis, anchor)
+        if anchor is not None:
+            tip, tail = (np.asarray(p, float) for p in anchor)
+            along = (tail - tip) / max(1e-6, float(np.linalg.norm(tail - tip)))
+            axis.joint = Joint(axis.project(tail)[0], tail, along)
         tilt = (axis.angle_deg - cfg.expected_angle_deg + 180.0) % 360.0 - 180.0
         if abs(tilt) > cfg.max_tilt_deg and anchor is not None:
             # The line was made to pass through the located cap: a steep line
@@ -276,7 +319,12 @@ class ComponentDetector:
     def _refine(self, gray: np.ndarray, axis: Axis, anchor=None) -> tuple[Axis, float]:
         offsets, best, thr = self._centre_scores(gray, axis)
         ok = best >= thr
-        support = float(ok.mean())
+        if anchor is not None:
+            start = int(np.clip(axis.project(anchor[1])[0], 0, len(ok) - 1))
+            support = float(ok[start:].mean())
+            ok[:start] = False
+        else:
+            support = float(ok.mean())
         if ok.sum() < 5:
             return axis, support
         s = np.nonzero(ok)[0].astype(float)
@@ -288,6 +336,16 @@ class ComponentDetector:
         bend, bent_support = self._trace_bend(gray, straight, anchor)
         if bend is None:
             return straight, support
+        if anchor is not None:
+            # The straight line through the whole of the traced cable: the
+            # one fitted above follows whichever stretch of a bent cable
+            # shows best, and that changes from picture to picture
+            start = int(np.clip(straight.project(anchor[1])[0], 0, len(bend) - 2))
+            at = np.arange(len(bend), dtype=float)
+            m, b = np.polyfit(at[start:], bend[start:], 1)
+            origin, u = straight.point(0.0) + b * straight.n, straight.u + m * straight.n
+            bend = bend - (m * at + b)
+            u = u / np.linalg.norm(u)
         return Axis(origin, u, axis.length, bend), max(support, bent_support)
 
     BEND_MIN_PX = 1.0  # smaller deviations are left to the straight axis
@@ -317,17 +375,16 @@ class ComponentDetector:
         sat[sat < 0.5] = 0.0  # below the detection threshold
         n_off, width = sat.shape
         if anchor is not None:
-            # A located cap: the centre line must run through it.
-            (sa, ta), (sb, tb) = axis.project(anchor[0]), axis.project(anchor[1])
-            if max(abs(ta), abs(tb)) > D - 2:
+            # A located cap: the cable goes into it at its tail. What lies
+            # before that is the cap, which may be turned.
+            s_tail, t_tail = axis.project(anchor[1])
+            if abs(t_tail) > D - 2:
                 raise DetectionError("The located cap is not on the cable line found in the image. "
                                      "Check the ROI and the taught cap.")
-            lo, hi = sorted((sa, sb))
-            cols = np.arange(max(0, int(np.ceil(lo))), min(width, int(np.floor(hi)) + 1))
-            if len(cols):
-                target = np.interp(cols, [sa, sb] if sa < sb else [sb, sa], [ta, tb] if sa < sb else [tb, ta])
-                near = np.abs(offs[:, None] - target[None, :]) <= 1.5
-                sat[:, cols] = np.where(near, 3.0, 0.0)
+            first = int(np.clip(np.ceil(s_tail), 0, width - 1))
+            near = np.abs(offs - t_tail) <= cfg.max_center_offset_px
+            sat[:, :first] = 0.0
+            sat[:, first:first + 5] = np.where(near, 3.0, 0.0)[:, None]
         move, drift = 0.15, 0.004 * np.abs(offs)
         acc = sat[:, 0] - drift
         back = np.zeros((n_off, width), np.int8)
