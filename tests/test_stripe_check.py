@@ -184,7 +184,11 @@ class StripeCheckTests(unittest.TestCase):
                 result = self.check.inspect("part", frame)
                 self.assertEqual(result.judgement, "NG", result.error)
                 self.assertEqual(result.count, 4)
-        for bad in (cable([380, 420]), cable([]), cable(body="grey"),
+        grey = cable(body="grey")
+        # As light as the bench, so no cable shows: not OK, but not NG either
+        self.assertEqual(self.check.inspect("part", grey).judgement, "ERROR")
+        grey[:68] = grey[92:] = 90
+        for bad in (cable([380, 420]), cable([]), grey,
                     cable(colours=["yellow", "red", "yellow"])):
             self.assertEqual(self.check.inspect("part", bad).judgement, "NG")
 
@@ -255,8 +259,12 @@ class StripeCheckTests(unittest.TestCase):
         wrong = frame.copy()
         wrong[68:92, 396:404] = COLOURS_BGR["red"]
         self.assertFalse(self.check.inspect("part", wrong).ok)
+        # The paint and the cable are checked themselves, so a much lighter
+        # bench is no reason to stop, and doesn't excuse wrong paint
         frame[:68] = frame[92:] = 200
-        self.assertEqual(self.check.inspect("part", frame).judgement, "ERROR")
+        self.assertTrue(self.check.inspect("part", frame).ok)
+        frame[68:92, 396:404] = COLOURS_BGR["red"]
+        self.assertEqual(self.check.inspect("part", frame).judgement, "NG")
 
     def test_unreadable_model_does_not_skip_the_check(self):
         model = self.check.teach("part", cable(), [group()])
@@ -292,6 +300,110 @@ class StripeCheckTests(unittest.TestCase):
         legacy = Path(self.check._model_path("part"))
         legacy.write_text(json.dumps({"part_number": "part", "count": 3}), encoding="utf-8")
         self.assertEqual(self.check.inspect("part", cable()).judgement, "ERROR")
+
+    # ── What the check was rewritten for: see bands.py ──────────────────────
+
+    @staticmethod
+    def dark_slot(centres=(370, 396, 422), colours=None, *, bench=(150, 24), shine=70,
+                  jacket=24, slope=0.0, seed=0):
+        """A glossy black cable from one side of the picture to the other.
+        `bench` is the light above it and below it; 24 is as dark as the
+        cable, so the edge on that side doesn't show at all."""
+        h, w = 200, 800
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+        t = ys - 100 - slope * (xs - 400)
+        frame = np.where(t[..., None] < 0, bench[0], bench[1]) * np.ones(3)
+        on = np.abs(t) <= 9
+        frame[on] = jacket
+        for x, name in zip(centres, colours or ["orange"] * len(centres)):
+            frame[on & (np.abs(xs - x) <= 5)] = COLOURS_BGR[name]
+        frame[np.abs(t + 3) <= 1.5] += shine
+        noise = np.random.default_rng(seed).normal(0, 3, frame.shape)
+        return cv2.GaussianBlur(np.clip(frame + noise, 0, 255).astype(np.uint8), (0, 0), 0.8)
+
+    def slot_group(self, colour="orange", body="black"):
+        return dict(area=dict(x=0, y=50, width=800, height=100),
+                    roi=dict(x=352, y=84, width=88, height=32),
+                    body=body, colour=colour, count=3)
+
+    def test_one_or_no_visible_cable_edge(self):
+        for bench in ((150, 24), (24, 150), (24, 24)):
+            with self.subTest(bench=bench):
+                def shot(*a, **k):
+                    return self.dark_slot(*a, bench=bench, **k)
+                self.check.teach("part", shot(), [self.slot_group()])
+                self.assertTrue(self.check.inspect("part", shot(seed=1)).ok)
+                self.assertTrue(self.check.inspect("part", shot((570, 596, 622), seed=2)).ok)
+                self.assertTrue(self.check.inspect("part", shot(slope=0.05, seed=3)).ok)
+                for centres, colours, n in (((370, 396), None, 2), ((370, 422), None, 2),
+                                            ((370, 396, 422, 448), None, 4), ((), None, 0),
+                                            ((370, 396, 422), ["orange", "green", "orange"], 3)):
+                    bad = self.check.inspect("part", shot(centres, colours, seed=4))
+                    self.assertEqual((bad.judgement, bad.count), ("NG", n), bad.error)
+
+    def test_a_bench_without_a_cable_is_never_ok_or_ng(self):
+        self.check.teach("part", self.dark_slot(), [self.slot_group()])
+        for light in (150, 24):
+            empty = np.full((200, 800, 3), light, np.uint8)
+            self.assertEqual(self.check.inspect("part", empty).judgement, "ERROR")
+        self.assertTrue(self.check.inspect("part", np.full((200, 800, 3), 150, np.uint8)).no_cable)
+
+    def test_white_grey_and_black_stripes(self):
+        for colour, body, jacket in (("white", "black", 24), ("grey", "black", 24),
+                                     ("black", "grey", 128), ("white", "grey", 128)):
+            with self.subTest(stripes=colour, cable=body):
+                def shot(centres=(370, 396, 422), colours=None, seed=0):
+                    return self.dark_slot(centres, colours or [colour] * len(centres),
+                                          bench=(70, 70), shine=30, jacket=jacket, seed=seed)
+                g = self.slot_group(colour, body)
+                found, _ = stripes.read_group(shot(), g["roi"], g["area"])
+                self.assertEqual((found["seen_colour"], found["count"]), (colour, 3))
+                self.check.teach("part", shot(), [g])
+                self.assertTrue(self.check.inspect("part", shot(seed=1)).ok)
+                self.assertTrue(self.check.inspect("part", shot((570, 596, 622), seed=2)).ok)
+                for bad in (shot((370, 396)), shot((370, 422)), shot((370, 396, 422, 448)),
+                            shot(()), shot(colours=[colour, "red", colour])):
+                    result = self.check.inspect("part", bad)
+                    self.assertEqual(result.judgement, "NG", result.error)
+
+    def test_single_stripe(self):
+        g = self.slot_group()
+        g["count"] = 1
+        self.check.teach("part", self.dark_slot((396,)), [g])
+        self.assertTrue(self.check.inspect("part", self.dark_slot((596,), seed=1)).ok)
+        for bad in (self.dark_slot(()), self.dark_slot((396, 422)),
+                    self.dark_slot((396,), ["green"])):
+            self.assertEqual(self.check.inspect("part", bad).judgement, "NG")
+
+    def test_spare_cable_in_the_roi_cannot_pass_for_the_part(self):
+        self.check.teach("part", self.dark_slot(bench=(150, 150)), [self.slot_group()])
+        spare = self.dark_slot((600, 626, 652), bench=(150, 150))[88:112]
+        for centres in ((370, 396, 422), (370, 422), (396,), ()):
+            with self.subTest(stripes=len(centres)):
+                frame = self.dark_slot(centres, bench=(150, 150), seed=1)
+                frame[118:142] = spare
+                self.assertEqual(self.check.inspect("part", frame).judgement, "ERROR")
+
+    def test_a_cable_lying_higher_is_not_a_second_cable(self):
+        self.check.teach("part", self.dark_slot(bench=(150, 150)), [self.slot_group()])
+        for shift in (-24, 24):
+            frame = np.roll(self.dark_slot((570, 596, 622), bench=(150, 150), seed=1), shift, axis=0)
+            result = self.check.inspect("part", frame)
+            self.assertTrue(result.ok, result.error)
+
+    def test_reteaching_keeps_the_old_check_s_recipe(self):
+        path = Path(self.check._model_path("part"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        old = json.dumps({"part_number": "part", "engine": "marker_engine", "groups": []})
+        path.write_text(old, encoding="utf-8")
+        self.assertEqual(self.check.inspect("part", cable()).judgement, "ERROR")
+        self.check.teach("part", cable(), [group()])
+        self.assertTrue(self.check.inspect("part", cable(seed=1)).ok)
+        kept = path.parent / stripes.OLD_MODELS / path.name
+        self.assertEqual(kept.read_text(encoding="utf-8"), old)
+        self.check.teach("part", cable(), [group()])
+        self.assertEqual(kept.read_text(encoding="utf-8"), old)
+        self.assertEqual(self.check.taught_parts(), ["part"])
 
 
 if __name__ == "__main__":

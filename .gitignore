@@ -35,3 +35,6 @@ seed_images/
 
 # The last picture a stripe group could not be read from - local to each machine
 logs/stripe_read_failed/
+
+# Pictures of parts for testing the stripe check - local to each machine
+stripe_pictures/
