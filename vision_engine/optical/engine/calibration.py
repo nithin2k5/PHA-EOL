@@ -1,10 +1,8 @@
 """Pixel-to-millimetre calibration.
 
-Three ways to obtain the scale of the measurement plane:
+Two ways to obtain the scale of the measurement plane:
 
 * ``two_point``  - operator marks two points a known distance apart.
-* ``ruler``      - operator marks a span along a ruler; graduation ticks are
-                   detected and their spacing gives the scale.
 * ``chessboard_plane`` - a chessboard lying on the measurement plane gives a
                    full plane homography, which also corrects perspective.
 
@@ -43,7 +41,7 @@ Point = Sequence[float]
 class CalibrationData:
     calibration_id: str | None = None
     created_at: str | None = None
-    method: str | None = None  # two_point | ruler | chessboard_plane
+    method: str | None = None  # two_point | chessboard_plane
     mm_per_pixel: float | None = None
     reference_mm: float | None = None
     reference_px: float | None = None
@@ -180,108 +178,6 @@ def scale_from_points(p1: Point, p2: Point, known_mm: float) -> tuple[float, flo
             f"The two points are only {px:.1f} px apart; pick points at least "
             f"{MIN_REFERENCE_PX:.0f} px apart (longer is more accurate).")
     return known_mm / px, px
-
-
-# ------------------------------------------------------------------ ruler
-@dataclass
-class RulerResult:
-    period_px: float
-    mm_per_pixel: float
-    tick_positions: list[float]  # distances along the segment, px
-    tick_points: list[list[float]]  # image coordinates of the ticks
-    residual_px: float  # RMS deviation of ticks from a perfectly regular spacing
-    span_px: float
-
-
-def _sample_along(gray: np.ndarray, p_a: Point, p_b: Point, band_px: int) -> np.ndarray:
-    a, b = np.asarray(p_a, float), np.asarray(p_b, float)
-    length = float(np.linalg.norm(b - a))
-    u = (b - a) / length
-    n = np.array([-u[1], u[0]])
-    s = np.arange(0.0, length, 1.0)
-    t = np.arange(-band_px, band_px + 1.0)
-    S, T = np.meshgrid(s, t)
-    mx = (a[0] + S * u[0] + T * n[0]).astype(np.float32)
-    my = (a[1] + S * u[1] + T * n[1]).astype(np.float32)
-    strip = cv2.remap(gray.astype(np.float32), mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-    return strip.mean(axis=0)
-
-
-def _parabolic(y_m1: float, y0: float, y_p1: float) -> float:
-    denom = y_m1 - 2 * y0 + y_p1
-    if abs(denom) < 1e-12:
-        return 0.0
-    return float(np.clip(0.5 * (y_m1 - y_p1) / denom, -0.5, 0.5))
-
-
-def detect_ruler_ticks(image: np.ndarray, p_a: Point, p_b: Point, tick_spacing_mm: float,
-                       band_px: int = 3, min_period_px: float = 3.0) -> RulerResult:
-    """Find evenly spaced graduation marks between two points on a ruler.
-
-    The operator places the two points along the graduations (perpendicular
-    to the tick marks). The tick period is estimated by autocorrelation and
-    refined by a straight-line fit through the individual tick positions.
-    """
-    if tick_spacing_mm <= 0:
-        raise CalibrationError("Tick spacing must be a positive number of millimetres.")
-    gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    span = math.dist(p_a, p_b)
-    if span < MIN_REFERENCE_PX * 2:
-        raise CalibrationError("Mark a longer span along the ruler (at least 40 px).")
-    prof = _sample_along(gray, p_a, p_b, band_px)
-    # Remove illumination trend, keep the periodic structure.
-    win = max(9, int(span // 8) | 1)
-    trend = np.convolve(np.pad(prof, win // 2, mode="edge"), np.ones(win) / win, mode="valid")
-    x = prof - trend
-    x = x - x.mean()
-    if np.std(x) < 1e-6:
-        raise CalibrationError("No graduation contrast found along the marked line.")
-    ac = np.correlate(x, x, mode="full")[len(x) - 1:]
-    ac /= ac[0]
-    lo = int(math.ceil(min_period_px))
-    hi = len(ac) // 3
-    if hi <= lo + 2:
-        raise CalibrationError("Marked span is too short for the tick spacing.")
-    seg = ac[lo:hi]
-    peaks = [i for i in range(1, len(seg) - 1) if seg[i] >= seg[i - 1] and seg[i] > seg[i + 1] and seg[i] > 0.2]
-    if not peaks:
-        raise CalibrationError("Graduation marks are not regular enough to detect. "
-                               "Use the two-point method or adjust the points.")
-    # First strong peak = the finest graduation period.
-    best = max(seg[p] for p in peaks)
-    first = next(p for p in peaks if seg[p] >= 0.6 * best)
-    k = first + lo
-    period0 = k + _parabolic(ac[k - 1], ac[k], ac[k + 1])
-
-    # Ticks are dark or bright: choose the polarity with the stronger extrema.
-    sig = -x if abs(x.min()) > abs(x.max()) else x
-    positions = []
-    start = int(np.argmax(sig[: int(period0) + 1]))
-    pos = float(start)
-    while pos < len(sig) - 1:
-        c = int(round(pos))
-        lo_i, hi_i = max(1, c - int(period0 // 3)), min(len(sig) - 2, c + int(period0 // 3))
-        if hi_i <= lo_i:
-            break
-        j = lo_i + int(np.argmax(sig[lo_i:hi_i + 1]))
-        positions.append(j + _parabolic(sig[j - 1], sig[j], sig[j + 1]))
-        pos = positions[-1] + period0
-    if len(positions) < 4:
-        raise CalibrationError("Fewer than four graduation marks found along the line.")
-    idx = np.arange(len(positions))
-    slope, intercept = np.polyfit(idx, positions, 1)
-    resid = np.asarray(positions) - (slope * idx + intercept)
-    a, b = np.asarray(p_a, float), np.asarray(p_b, float)
-    u = (b - a) / span
-    tick_points = [(a + p * u).tolist() for p in positions]
-    return RulerResult(
-        period_px=float(slope),
-        mm_per_pixel=float(tick_spacing_mm / slope),
-        tick_positions=[float(p) for p in positions],
-        tick_points=tick_points,
-        residual_px=float(np.sqrt(np.mean(resid ** 2))),
-        span_px=float(span),
-    )
 
 
 # ------------------------------------------------------------- chessboards

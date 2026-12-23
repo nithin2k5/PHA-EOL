@@ -11,13 +11,14 @@ starts and P3 where it ends, and measures A = P1-P2 (the cap) and B = P2-P3
 (the foam) in millimetres, each judged against its limits. The cap is found
 by its taught appearance, and the foam as the thick, textured part after it.
 
-Keep it in step with OpticalMeasurement by copying core/ again, not by
-editing it here. Its settings file and calibration store (config.py,
+It has since been changed here (a cap turned at its sleeve, the foam found by
+its look, the scale from two points only), so don't copy core/ over it.
+Its settings file and calibration store (config.py,
 calibration.py) are not used: vision_engine/optical/optical_check.py keeps
 each camera's scale and each part's settings in vision_models/.
 """
 from .annotator import annotate
-from .calibration import CalibrationData, CalibrationError, detect_ruler_ticks, scale_from_points, with_scale
+from .calibration import CalibrationData, CalibrationError, scale_from_points, with_scale
 from .cap_reference import CONTEXT_PX, cut_reference, library_entry
 from .config import AppSettings, DetectionSettings, ToleranceSettings
 from .measurement_engine import InspectionResult, MeasurementEngine, Status
@@ -34,7 +35,6 @@ __all__ = [
     "ToleranceSettings",
     "annotate",
     "cut_reference",
-    "detect_ruler_ticks",
     "library_entry",
     "scale_from_points",
     "with_scale",

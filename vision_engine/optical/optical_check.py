@@ -14,11 +14,13 @@ OK / NG / ERROR the test console shows. It is a check of its own, next to the
 stripe and object checks, and shares nothing with them but the cameras and the pictures kept.
 
 Methodology:
-  - Calibration: a ruler lies in the picture at the cable's height. Once per
-    camera the operator draws a box along it and gives either the length the
-    box spans (known length) or the spacing of the ruler's marks (the marks
-    are then found in the picture). This gives millimetres per pixel at the
-    camera's frame size, until the camera is moved, refocused or resized.
+  - Calibration: by two points, and nothing else. Once per camera the
+    operator clicks two points at the cable's height whose distance apart is
+    known (two holes of the fixture, two marks of a ruler laid there) and
+    types that distance. This gives millimetres per pixel at the camera's
+    frame size, until the camera is moved, refocused or resized. A scale
+    kept from a box or from ruler marks, as earlier versions made them, isn't
+    used: the camera has to be calibrated again.
   - Teach: on a good part the operator draws the inspection area (the whole
     cable, from before the cap to past the foam), a box tightly around the
     cap starting exactly at its tip, says which end the cap is at, and types
@@ -50,8 +52,8 @@ import numpy as np
 from .. import camera, captures
 from ..config import ROOT_DIR, load_camera_config
 from .engine import (AppSettings, CalibrationData, CalibrationError, InspectionResult,
-                     MeasurementEngine, Status, annotate, cut_reference, detect_ruler_ticks,
-                     library_entry, scale_from_points, with_scale)
+                     MeasurementEngine, Status, annotate, cut_reference, library_entry,
+                     scale_from_points, with_scale)
 
 _MODELS_ROOT = os.path.join(ROOT_DIR, "vision_models")
 
@@ -70,11 +72,12 @@ SIDES = ("left", "right", "top", "bottom")
 _ENGINE_LOCK = threading.RLock()
 _ANGLE = {"left": 0.0, "top": 90.0, "right": 180.0, "bottom": 270.0}
 
-# Calibration methods: a box spanning a known length, or the ruler's marks
-METHODS = ("length", "ruler", "points")
+# The one calibration method, as saved with a scale
+METHOD = "points"
 
-# A calibration from a length shorter than this, in pixels, is too coarse
-MIN_SCALE_PX = 50
+# Points nearer than this, in pixels, give too coarse a scale: each is placed to
+# about a pixel, which is then 1 % of every length measured
+MIN_SCALE_PX = 100
 
 # The limits each part keeps, in mm
 LIMIT_KEYS = ("a_min", "a_max", "b_min", "b_max")
@@ -213,14 +216,6 @@ def check_limits(limits) -> Optional[str]:
     return None
 
 
-def box_line(box: dict) -> Tuple[Tuple[float, float], Tuple[float, float]]:
-    """The line along a box's middle, over its long side."""
-    x, y, w, h = box["x"], box["y"], box["width"], box["height"]
-    if w >= h:
-        return (float(x), y + h / 2.0), (float(x + w), y + h / 2.0)
-    return (x + w / 2.0, float(y)), (x + w / 2.0, float(y + h))
-
-
 def box_inside(inner: dict, outer: dict) -> bool:
     return (inner["x"] >= outer["x"] and inner["y"] >= outer["y"]
             and inner["x"] + inner["width"] <= outer["x"] + outer["width"]
@@ -236,44 +231,28 @@ def average_frames(frames) -> np.ndarray:
     return cv2.convertScaleAbs(acc, alpha=1.0 / len(frames))
 
 
-def compute_scale(frame: np.ndarray, box: Optional[dict], method: str, value_mm: float,
-                  points=None) -> dict:
-    """The calibration from a box drawn along the ruler in `frame`, or from
-    two points clicked on it.
-
-    `method` "length": the box's long side spans `value_mm`. "ruler": the
-    ruler's marks along the box are `value_mm` apart and are found in the
-    picture. "points": the two `points` ((x, y) each, in any direction) are
-    `value_mm` apart, such as two holes of the fixture. Returns {"mm_per_px",
-    "length_px", "ticks", "residual_px", "points"}; raises ValueError when no
-    scale can be had from it.
+def compute_scale(points, value_mm: float) -> dict:
+    """The scale from two `points` ((x, y) each, in image pixels, in any
+    direction) that are `value_mm` apart: {"mm_per_px", "length_px",
+    "points", "mm_per_100"}, the last being how many millimetres wrong a
+    length of 100 mm is for each pixel a point is misplaced. Raises
+    ValueError when no scale can be had from them.
     """
-    if method not in METHODS:
-        raise ValueError("Choose how to calibrate.")
-    if value_mm is None or value_mm <= 0:
-        raise ValueError("The length must be more than 0 mm.")
-    if method == "points":
-        if points is None or len(points) != 2:
-            raise ValueError("Click the two points.")
-        p1, p2 = (tuple(map(float, p)) for p in points)
-    else:
-        p1, p2 = box_line(box)
+    if points is None or len(points) != 2:
+        raise ValueError("Click the two points.")
+    if value_mm is None or not value_mm > 0:
+        raise ValueError("The distance must be more than 0 mm.")
+    p1, p2 = (tuple(map(float, p)) for p in points)
     length_px = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
     if length_px < MIN_SCALE_PX:
-        raise ValueError("The %s only %d pixels %s. Use a longer stretch, at least %d pixels."
-                         % ("points are" if method == "points" else "box is", length_px,
-                            "apart" if method == "points" else "long", MIN_SCALE_PX))
+        raise ValueError("The points are only %d pixels apart. Choose two farther apart, at "
+                         "least %d pixels." % (length_px, MIN_SCALE_PX))
     try:
-        if method in ("length", "points"):
-            mm_per_px, _ = scale_from_points(p1, p2, value_mm)
-            return {"mm_per_px": mm_per_px, "length_px": length_px, "ticks": None,
-                    "residual_px": None, "points": [list(p1), list(p2)]}
-        ruler = detect_ruler_ticks(frame, p1, p2, value_mm)
+        mm_per_px, _ = scale_from_points(p1, p2, value_mm)
     except CalibrationError as e:
         raise ValueError(str(e))
-    return {"mm_per_px": ruler.mm_per_pixel, "length_px": length_px,
-            "ticks": len(ruler.tick_positions), "residual_px": ruler.residual_px,
-            "points": [list(p1), list(p2)], "tick_points": ruler.tick_points}
+    return {"mm_per_px": mm_per_px, "length_px": length_px, "points": [list(p1), list(p2)],
+            "mm_per_100": 100.0 / length_px}
 
 
 class OpticalCheck:
@@ -290,10 +269,7 @@ class OpticalCheck:
 
     # ── Calibration ─────────────────────────────────────────────────────────
 
-    def load_scale(self) -> Optional[dict]:
-        """{"calibration" (the engine's CalibrationData as a dict), "box",
-        "method", "value_mm", "ticks", "frame_size", "mm_per_px",
-        "created"}, or None when the camera isn't calibrated."""
+    def _saved_scale(self) -> Optional[dict]:
         try:
             with open(self.scale_file, "r") as f:
                 scale = json.load(f)
@@ -301,22 +277,32 @@ class OpticalCheck:
             return None
         return scale if scale.get("mm_per_px") and scale.get("calibration") else None
 
-    def save_scale(self, frame: np.ndarray, box: Optional[dict], method: str, value_mm: float,
-                   points=None) -> dict:
-        """Calibrate from a box drawn along the ruler in `frame`, or from two
-        points clicked on it (see compute_scale), and save it."""
-        found = compute_scale(frame, box, method, value_mm, points)
+    def load_scale(self) -> Optional[dict]:
+        """{"calibration" (the engine's CalibrationData as a dict), "points",
+        "method", "value_mm", "length_px", "frame_size", "mm_per_px",
+        "created"}, or None when the camera isn't calibrated by two points."""
+        scale = self._saved_scale()
+        return scale if scale and scale.get("method") == METHOD else None
+
+    def scale_outdated(self) -> bool:
+        """True if the camera's only scale was not made from two points."""
+        return self._saved_scale() is not None and self.load_scale() is None
+
+    def save_scale(self, frame: np.ndarray, points, value_mm: float) -> dict:
+        """Calibrate from two points clicked in `frame`, `value_mm` apart
+        (see compute_scale), and save it."""
+        found = compute_scale(points, value_mm)
         h, w = frame.shape[:2]
-        cal = with_scale(CalibrationData(), method="ruler" if method == "ruler" else "two_point",
+        for x, y in found["points"]:
+            if not (0 <= x < w and 0 <= y < h):
+                raise ValueError("Both points must lie in the picture.")
+        cal = with_scale(CalibrationData(), method="two_point",
                          mm_per_pixel=found["mm_per_px"], image_size=(w, h),
                          reference_mm=value_mm, reference_px=found["length_px"],
                          points=found["points"])
         scale = {"calibration": cal.to_dict(), "mm_per_px": found["mm_per_px"],
-                 "frame_size": [w, h],
-                 "box": {k: int(box[k]) for k in ("x", "y", "width", "height")} if box else None,
-                 "points": found["points"],
-                 "method": method, "value_mm": value_mm, "length_px": found["length_px"],
-                 "ticks": found["ticks"], "residual_px": found["residual_px"],
+                 "frame_size": [w, h], "points": found["points"], "method": METHOD,
+                 "value_mm": value_mm, "length_px": found["length_px"],
                  "created": cal.created_at}
         os.makedirs(self.models_dir, exist_ok=True)
         _write_json(self.scale_file, scale)
@@ -326,6 +312,9 @@ class OpticalCheck:
         """(the calibration, None) for frames of `frame_size` (w, h), or
         (None, why there is none)."""
         scale = self.load_scale()
+        if scale is None and self.scale_outdated():
+            return None, f"{self.name}'s scale was not made from two points. " \
+                         f"Calibrate it again in Vision Settings."
         if scale is None:
             return None, f"{self.name} is not calibrated for the optical measurement. " \
                          f"Calibrate it in Vision Settings."

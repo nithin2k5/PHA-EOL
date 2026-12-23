@@ -89,7 +89,7 @@ class OpticalCheckTest(unittest.TestCase):
         self.code = SIDES[side]
         self.check = optical_check.OpticalCheck("cam1")
         frame = self.turned_picture(scene())
-        self.check.save_scale(frame, None, "points", 20.0, points=[(20, 20), (220, 20)])
+        self.check.save_scale(frame, [(20, 20), (220, 20)], 20.0)
         boxes = [rotated_box(b, self.code) for b in (ROI, CAP_BOX, FOAM_BOX)]
         _, result = self.check.teach("part", [frame], boxes[0], boxes[1], side, LIMITS, boxes[2])
         self.assertTrue(result.ok, result.error)
@@ -138,6 +138,42 @@ class OpticalCheckTest(unittest.TestCase):
                    dict(cap=None, blocks=False),
                    dict(foam=False), dict(foam=False, turn=6)):
             self.assertFalse(self.inspect(**kw).ok, kw)
+
+    def test_scale_comes_from_two_points_in_any_direction(self):
+        check = optical_check.OpticalCheck("cam1")
+        for points, mm in (([(100, 50), (500, 50)], 40.0), ([(500, 50), (100, 50)], 40.0),
+                           ([(300, 20), (300, 270)], 25.0), ([(100, 20), (400, 260)], 38.42)):
+            scale = check.save_scale(scene(), points, mm)
+            self.assertAlmostEqual(scale["mm_per_px"], 0.1, places=3)
+            self.assertEqual(check.load_scale()["points"], [list(map(float, p)) for p in points])
+            cal, why = check.calibration_for((W, H))
+            self.assertIsNone(why)
+            self.assertAlmostEqual(cal.distance_mm(*points), mm, places=6)
+
+    def test_points_that_give_no_scale(self):
+        check = optical_check.OpticalCheck("cam1")
+        for points, mm in ((None, 10), ([(5, 5)], 10), ([(5, 5), (400, 5)], 0),
+                           ([(5, 5), (400, 5)], None), ([(5, 5), (400, 5)], float("nan")),
+                           ([(5, 5), (60, 5)], 10), ([(5, 5), (W + 50, 5)], 10)):
+            with self.assertRaises(ValueError, msg=(points, mm)):
+                check.save_scale(scene(), points, mm)
+        self.assertIsNone(check.load_scale())
+
+    def test_scale_not_from_points_is_not_used(self):
+        self.teach()
+        self.assertTrue(self.inspect().ok)
+        for method in ("length", "ruler"):
+            scale = self.check._saved_scale()
+            scale["method"] = method
+            optical_check._write_json(self.check.scale_file, scale)
+            self.assertIsNone(self.check.load_scale())
+            self.assertTrue(self.check.scale_outdated())
+            result = self.inspect()
+            self.assertEqual(result.judgement, "ERROR")
+            self.assertIn("two points", result.error)
+        # The part needs no re-teaching once the camera has its two points
+        self.check.save_scale(scene(), [(20, 20), (220, 20)], 20.0)
+        self.assert_good(self.inspect(), "calibrated again")
 
 
 if __name__ == "__main__":
