@@ -216,6 +216,21 @@ def _blobs(mask, bridge: int, area) -> List[tuple]:
             for s, c in zip(stats[1:], centres[1:]) if s[4] >= 8]
 
 
+def _joined(blobs, height: float) -> List[tuple]:
+    """Patches with the halves of a stripe the reflection cut in two put
+    back together: one above the other, and no taller than a stripe."""
+    out: List[tuple] = []
+    for b in sorted(blobs, key=lambda b: -b[2] * b[3]):
+        for i, o in enumerate(out):
+            top, bottom = min(b[1] - b[3] / 2, o[1] - o[3] / 2), max(b[1] + b[3] / 2, o[1] + o[3] / 2)
+            if abs(b[0] - o[0]) <= 0.5 * max(b[2], o[2]) and bottom - top <= 1.3 * height:
+                out[i] = (o[0], (top + bottom) / 2, max(o[2], b[2]), bottom - top)
+                break
+        else:
+            out.append(b)
+    return out
+
+
 def _rows_of(blobs, gap: float, height: float, angle: float) -> List[list]:
     """Patches gathered into rows running along the cable's taught angle."""
     slope = np.tan(np.radians(angle))
@@ -225,7 +240,7 @@ def _rows_of(blobs, gap: float, height: float, angle: float) -> List[list]:
             last = row[-1]
             dx = b[0] - last[0]
             off = abs(b[1] - last[1] - slope * dx)
-            if dx - (b[2] + last[2]) / 2 <= gap and off <= 0.35 * height + 0.1 * dx:
+            if dx - (b[2] + last[2]) / 2 <= gap and off <= 0.4 * height + 0.1 * dx:
                 row.append(b)
                 break
         else:
@@ -235,21 +250,57 @@ def _rows_of(blobs, gap: float, height: float, angle: float) -> List[list]:
 
 def _axis_of(row, height: float, angle: float) -> Axis:
     xs, ys = np.array([b[0] for b in row]), np.array([b[1] for b in row])
-    if len(row) > 1 and np.ptp(xs) >= 1.5 * height:
+    # Where only one half of a stripe shows, its middle isn't the cable's
+    whole = min(b[3] for b in row) >= 0.7 * height
+    if len(row) > 1 and whole and np.ptp(xs) >= 1.5 * height:
         fit = float(np.degrees(np.arctan(np.polyfit(xs, ys, 1)[0])))
         angle = float(np.clip(fit, angle - ANGLE_TOL, angle + ANGLE_TOL))
     return Axis(float(xs.mean()), float(ys.mean()), angle)
 
 
-def _strengths(cols, jacket, line: bool):
-    """How strongly each column stands out: the way the paint does, and in
-    any other way."""
-    colour = _chroma(cols, jacket)
+def _strengths(cols, jacket, paint, line: bool):
+    """How strongly colours stand out from the jacket: towards the taught
+    paint, and in any other way.
+
+    Only colour towards the paint's own counts as paint. A grey cable often
+    looks bluish, more in one place than another, and next to it a plain
+    bench has a colour of its own; neither is a stripe.
+    """
     light = np.abs(cols[..., 0] - jacket[0])
-    return (light, colour) if line else (colour, light)
+    if line:
+        return light, _chroma(cols, jacket)
+    a, b = cols[..., 1] - jacket[1], cols[..., 2] - jacket[2]
+    u = np.array([paint[1] - jacket[1], paint[2] - jacket[2]], float)
+    u /= max(np.linalg.norm(u), 1e-6)
+    along, off = a * u[0] + b * u[1], np.abs(b * u[0] - a * u[1])
+    return np.maximum(along - 0.5 * off, 0.0), light
 
 
-def _paint_height(view: View, axis: Axis, bands, jacket, height: float, line: bool):
+def _along(strip) -> np.ndarray:
+    """The colour at each step along a straightened cable, without the
+    lamp's reflection.
+
+    On a glossy cable it runs through the stripes as a white line and cuts
+    each into an upper and a lower half. There it shows the lamp and not the
+    paint, so a band round that line is left out and the two halves are read
+    as one. The line is followed along the cable, as it wanders across where
+    the cable bends or lies at a slight angle.
+    """
+    n = len(strip)
+    if n < 5:
+        return np.median(strip, axis=0)
+    # Evened out along the cable, so the line and not a bright stripe is found
+    light = cv2.blur(strip[..., 0], (2 * n + 1, 1), borderType=cv2.BORDER_REPLICATE)
+    line = np.argmax(light, axis=0)
+    out = max(1, int(round(0.17 * n)))
+    # The rows left are as many at every step: the band is kept inside
+    line = np.clip(line, out, n - 1 - out)
+    rows = np.arange(n)[:, None]
+    order = np.argsort(np.abs(rows - line) <= out, axis=0, kind="stable")[:n - 2 * out - 1]
+    return np.median(np.take_along_axis(strip, order[..., None], axis=0), axis=0)
+
+
+def _paint_height(view: View, axis: Axis, bands, jacket, paint, height: float, line: bool):
     """(height, middle) across the cable of the paint in `bands`."""
     half = int(np.ceil(1.4 * height))
     s0 = int(np.floor(min(b[0] for b in bands)))
@@ -265,7 +316,7 @@ def _paint_height(view: View, axis: Axis, bands, jacket, height: float, line: bo
             return height, 0.0
         strength = np.abs(rows[:, 0] - np.median(strip[:, plain, 0], axis=1))
     else:
-        strength = _chroma(rows, jacket)
+        strength = _strengths(rows, jacket, paint, line)[0]
     core = strength[half - max(1, int(0.3 * height)):half + max(1, int(0.3 * height)) + 1]
     level = 0.5 * float(np.percentile(core, 75))
     painted = _runs(strength > max(level, 4.0))
@@ -294,43 +345,46 @@ class _Line:
     covers: List[Band]      # too wide to be a stripe: a sleeve, a finger, tape
 
 
-def _read_line(view: View, axis: Axis, height: float, s0: int, s1: int, jacket,
+def _read_line(view: View, axis: Axis, height: float, s0: int, s1: int, jacket, paint,
                strength_ref: float, width: Optional[float], line: bool) -> _Line:
     core = max(1, int(round(CORE * height / 2)))
     strip = axis.strip(view.lab, s0, s1, core)
-    # Half the rows have to show a band for it to count, so neither a narrow
-    # reflection along the cable nor a speck on it makes or hides one
-    cols = np.median(strip, axis=0)
+    cols = _along(strip)
     burnt = axis.strip(view.burnt, s0, s1, core).mean(axis=0)
-    main, other = _strengths(cols, jacket, line)
+    main, other = _strengths(cols, jacket, paint, line)
     least = max(2, int(0.35 * width)) if width else 2
     least_main = MIN_LIGHT_STEP if line else MIN_CHROMA
     low = max(8.0, 0.2 * strength_ref)
     if line:
         low = max(low, 0.5 * least_main)
-    found = _peaks_as_bands(main, low, max(least_main, 0.3 * strength_ref), least)
+    found = _peaks_as_bands(main, low, max(least_main, 0.35 * strength_ref), least)
     found = [r for r in found if r[1] - r[0] >= least]
 
     # Anything else that isn't jacket: bands of another kind of colour. The
     # soft rims of the stripes themselves are too narrow to count.
-    rest = other > (MIN_CHROMA if line else MIN_LIGHT_STEP)
-    rest |= main > low
+    tint = max(MIN_CHROMA + 2, 0.35 * strength_ref) if not line else MIN_CHROMA + 2
+    colour = _chroma(cols, jacket)
+    rest = (colour > tint) | (np.abs(cols[:, 0] - jacket[0]) > MIN_LIGHT_STEP)
     for a, b in found:
         rest[max(0, a - 1):b + 1] = False
     rest_least = max(2, int(np.ceil((0.55 if not line else 0.35) * width))) if width else 3
     spare = [(a, b) for a, b in _runs(rest) if b - a >= rest_least]
     if not line and len(spare):
-        # Light or dark bands have to run right across the cable
+        # Light or dark bands have to run right across the cable, on both
+        # sides of the reflection: that itself wanders a little
         light = strip[..., 0] - jacket[0]
+        middle = max(1, len(light) // 2)
+
+        def across(a, b, sign):
+            return min(np.mean(sign * part[:, a:b] > 0.6 * MIN_LIGHT_STEP)
+                       for part in (light[:middle], light[middle:]) if len(part)) >= 0.55
         spare = [(a, b) for a, b in spare
-                 if max(np.mean(light[:, a:b] > 0.5 * MIN_LIGHT_STEP),
-                        np.mean(light[:, a:b] < -0.5 * MIN_LIGHT_STEP)) >= 0.75
-                 or _chroma(cols[a:b], jacket).mean() > low]
+                 if across(a, b, 1) or across(a, b, -1) or colour[a:b].mean() > tint]
 
     bands, covers = [], []
     step = np.abs(np.diff(main))
     for (a, b), primary in [(r, True) for r in found] + [(r, False) for r in spare]:
-        part = main[a:b] if primary else np.maximum(main[a:b], other[a:b])
+        part = main[a:b] if primary else np.maximum(colour[a:b], other[a:b])
         # The colour from the middle of the band, clear of its blurred rims
         mid = part >= 0.8 * part.max()
         band = Band(float(a + s0), float(b + s0), np.median(cols[a:b][mid], axis=0), primary,
@@ -433,7 +487,7 @@ def _crosses(view: View, axis: Axis, height: float, band: Band) -> bool:
 # ── Teaching ────────────────────────────────────────────────────────────────
 
 def _paint_seen(view: View, roi) -> Optional[tuple]:
-    """(axis, height) of the coloured paint in the stripes ROI, or
+    """(axis, height, hue) of the coloured paint in the stripes ROI, or
     None when nothing in it has colour."""
     x, y, w, h = roi
     cut = view.lab[y:y + h, x:x + w]
@@ -454,11 +508,13 @@ def _paint_seen(view: View, roi) -> Optional[tuple]:
     if not blobs:
         return None
     tallest = max(b[3] for b in blobs)
-    blobs = [b for b in blobs if b[3] >= 0.55 * tallest]
+    blobs = [b for b in blobs if b[3] >= 0.4 * tallest]
+    blobs = _joined(blobs, float(h))
+    tallest = max(b[3] for b in blobs)
     rows = _rows_of(blobs, 1e9, tallest, 0.0)
     row = max(rows, key=lambda r: sum(b[2] * b[3] for b in r))
     height = float(np.median([b[3] for b in row]))
-    return _axis_of(row, height, 0.0), height
+    return _axis_of(row, height, 0.0), height, hue
 
 
 def _pattern_seen(view: View, roi) -> Optional[tuple]:
@@ -547,8 +603,9 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
             raise ReadError("No stripes found in the stripes ROI. Draw it round the stripes, "
                             "with a little cable either side.")
         axis, height, jacket = got
+        paint = None
     else:
-        axis, height = seen
+        axis, height, hue = seen
         jacket = None
     if height < 5:
         raise ReadError("The cable is only %d px thick in the picture. Move the camera closer "
@@ -561,19 +618,22 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
         if s_hi - s_lo < 8:
             raise ReadError("The cable ROI is too short round the stripes.")
         core = max(1, int(round(CORE * height / 2)))
-        cols = np.median(axis.strip(view.lab, s_lo, s_hi, core), axis=0)
+        strip = axis.strip(view.lab, s_lo, s_hi, core)
+        cols = _along(strip)
         inside = slice(max(0, int(box[0] - axis.x - s_lo)),
                        max(1, int(box[0] + box[2] - axis.x - s_lo)))
         near = cols[inside]
-        if jacket is None:
-            colour = _chroma(near)
-            bare = colour < 0.4 * np.percentile(colour, 98)
-            if bare.sum() < 2:
-                raise ReadError("Leave plain cable on both sides of the stripes in the "
-                                "stripes ROI.")
+        if not is_line:
+            # The columns with least of the paint's hue are bare jacket,
+            # whatever tint the jacket has itself
+            toward = near[:, 1] * np.cos(np.radians(hue)) + near[:, 2] * np.sin(np.radians(hue))
+            low, high = np.percentile(toward, [10, 95])
+            bare = toward < low + 0.3 * (high - low)
             jacket = np.median(near[bare], axis=0)
-        strength = float(np.percentile(_strengths(near, jacket, is_line)[0], 97))
-        line_read = _read_line(view, axis, height, s_lo, s_hi, jacket, strength, None, is_line)
+            paint = np.median(near[toward > low + 0.7 * (high - low)], axis=0)
+        strength = float(np.percentile(_strengths(near, jacket, paint, is_line)[0], 97))
+        line_read = _read_line(view, axis, height, s_lo, s_hi, jacket, paint, strength, None,
+                               is_line)
         main = [b for b in line_read.bands if b.primary]
         inner = [b for b in main if b.end > box[0] - axis.x and b.start < box[0] + box[2] - axis.x]
         if not inner:
@@ -581,7 +641,7 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
                             "with a little cable either side.")
         # Paint shows the cable's thickness and middle; take them from it
         height2, off = _paint_height(view, axis, [(b.start, b.end) for b in inner], jacket,
-                                     height, is_line)
+                                     paint, height, is_line)
         if height2 < 4:
             raise ReadError("The stripes don't run across the cable. Check the stripes ROI.")
         x, y = axis.point(0.0, off)
@@ -592,7 +652,8 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
     width = float(np.median([b.width for b in inner]))
     # Read again now that the stripes' width is known: a mark of another
     # kind among them is then seen for what it is
-    line_read = _read_line(view, axis, height, s_lo, s_hi, jacket, strength, width, is_line)
+    line_read = _read_line(view, axis, height, s_lo, s_hi, jacket, paint, strength, width,
+                           is_line)
     lo, hi = box[0] - axis.x, box[0] + box[2] - axis.x
     group = [b for b in line_read.bands if b.end > lo and b.start < hi]
     if not group:
@@ -653,7 +714,7 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
         "pitch": pitch, "span": float(group[-1].end - group[0].start),
         "gaps": gaps.tolist(), "count": len(group), "edge": _blur(group),
         "jacket": jacket.tolist(), "paint": paint.tolist(),
-        "strength": float(np.median(_strengths(labs, jacket, is_line)[0])),
+        "strength": float(np.median(_strengths(labs, jacket, paint, is_line)[0])),
         "relief": _relief(across, height).tolist(),
         "paints": labs.tolist(), "bands": group,
     }
@@ -740,8 +801,8 @@ def _coloured_places(view: View, taught: dict, area) -> List[Tuple[Axis, list]]:
     gap = GROUP_GAP * taught["pitch"] if taught["pitch"] else 2 * taught["width"]
     places = []
     for mask in masks:
-        blobs = [b for b in _blobs(mask, int(0.45 * height), area)
-                 if 0.5 * height <= b[3] <= 1.7 * height
+        blobs = [b for b in _joined(_blobs(mask, int(0.45 * height), area), height)
+                 if 0.28 * height <= b[3] <= 1.7 * height
                  and 0.3 * taught["width"] <= b[2] <= max(1.5 * taught["span"],
                                                           3 * taught["width"])]
         rows = _rows_of(blobs, gap, height, taught["angle"])
@@ -796,7 +857,8 @@ def _jacket_here(view: View, taught: dict, axis: Axis, seeds, s_lo: int, s_hi: i
     cable of the wrong colour isn't read as extra stripes."""
     ref = np.asarray(taught["jacket"], float)
     core = max(1, int(round(CORE * taught["height"] / 2)))
-    cols = np.median(axis.strip(view.lab, s_lo, s_hi, core), axis=0)
+    strip = axis.strip(view.lab, s_lo, s_hi, core)
+    cols = _along(strip)
     s, side = np.arange(s_lo, s_hi), 2 * taught["width"] + 1
     lo, hi = min(a for a, _ in seeds), max(b for _, b in seeds)
     bare = np.ones(len(s), bool)
@@ -823,14 +885,17 @@ def _judge_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Option
 
     jacket = _jacket_here(view, taught, axis, seeds, s_lo, s_hi)
     out = Reading(axis=axis, height=height, jacket=jacket)
-    for _ in range(2):
-        read = _read_line(view, axis, height, s_lo, s_hi, jacket, taught["strength"], width, line)
+    for _ in range(3):
+        read = _read_line(view, axis, height, s_lo, s_hi, jacket, taught["paint"],
+                          taught["strength"], width, line)
         group = _group_round(read.bands, seeds, gap)
-        main = [b for b in group if b.primary]
-        if not main:
+        if not group:
             return None
+        # With every stripe painted wrong, their own colour shows their height
+        main = [b for b in group if b.primary] or group
+        paint = taught["paint"] if main[0].primary else np.median([b.lab for b in main], axis=0)
         tall, off = _paint_height(view, axis, [(b.start, b.end) for b in main], jacket,
-                                  height, line)
+                                  paint, height, line)
         if abs(off) > 0.5 and abs(off) < height:
             # Put the line through the middle of the paint, and read again
             x, y = axis.point(0.0, off)
@@ -868,7 +933,7 @@ def _judge_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Option
                 wrong.append("wrong cable colour")
                 # Not the taught jacket, so it may not be a cable at all
                 out.on_cable = out.on_cable and float(_chroma(out.jacket)) < 2 * JACKET_CHROMA
-    out.odd_height = abs(tall - height) > 0.5 * height
+    out.odd_height = abs(tall - height) > 0.3 * height
     if abs(tall - height) > max(HEIGHT_TOL * height, 2.0):
         faults.append("the stripes are %.0f px tall, but %.0f px when taught - check the cable, "
                       "and that the camera hasn't moved" % (tall, height))

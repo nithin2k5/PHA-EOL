@@ -401,7 +401,11 @@ class StripeCheck:
 
     def teach(self, part_number: str, frames, groups: List[dict]) -> dict:
         """Teach a good part's stripe groups (see teach()) and save them."""
-        model = teach(part_number, frames, groups, self.presets)
+        try:
+            model = teach(part_number, frames, groups, self.presets)
+        except ValueError as e:
+            _keep_failed_teach(self.source, frames, groups, e)
+            raise
         self.save_model(model)
         self._learn_colours(model["groups"])
         return model
@@ -506,6 +510,22 @@ def _keep_failed_read(source, frame, roi, area, body, colour, count, error) -> N
                       f, indent=2, default=str)
     except Exception as e:
         print(f"[STRIPES] could not keep the failed read: {e}")
+
+
+def _keep_failed_teach(source, frames, groups, error) -> None:
+    """The same for a part that couldn't be saved: every picture it was
+    taught from, as they can differ from the one the ROIs were read on."""
+    try:
+        os.makedirs(FAILED_READ_DIR, exist_ok=True)
+        frames = [frames] if isinstance(frames, np.ndarray) else list(frames)
+        for n, frame in enumerate(frames[:TEACH_FRAMES], start=1):
+            cv2.imwrite(os.path.join(FAILED_READ_DIR, "teach_%d.png" % n), frame)
+        with open(os.path.join(FAILED_READ_DIR, "teach.json"), "w", encoding="utf-8") as f:
+            json.dump({"time": datetime.now().isoformat(timespec="seconds"), "camera": source,
+                       "pictures": len(frames), "groups": groups, "error": str(error)},
+                      f, indent=2, default=str)
+    except Exception as e:
+        print(f"[STRIPES] could not keep the failed teach: {e}")
 
 
 def _learn(frame: np.ndarray, area, roi, colour: Optional[str]) -> dict:

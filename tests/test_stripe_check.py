@@ -55,6 +55,9 @@ class StripeCheckTests(unittest.TestCase):
         root = patch.object(stripes, "_MODELS_ROOT", temp.name)
         root.start()
         self.addCleanup(root.stop)
+        kept = patch.object(stripes, "FAILED_READ_DIR", str(Path(temp.name) / "failed"))
+        kept.start()
+        self.addCleanup(kept.stop)
         self.check = stripes.StripeCheck("cam1")
         quiet = contextlib.redirect_stdout(io.StringIO())
         quiet.__enter__()
@@ -341,6 +344,64 @@ class StripeCheckTests(unittest.TestCase):
                     bad = self.check.inspect("part", shot(centres, colours, seed=4))
                     self.assertEqual((bad.judgement, bad.count), ("NG", n), bad.error)
 
+    @staticmethod
+    def cut_by_glare(centres=(360, 386, 409), colours=None, *, glare=170, patch=45,
+                     body=(140, 112, 106), light=1.0, seed=0):
+        """Green stripes on a thick glossy cable of a bluish grey, by its purple
+        sleeve, as on the line. The lamp's reflection cuts every stripe into
+        an upper and a lower half; it is widest round x = 385."""
+        h, w = 200, 800
+        ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+        t = ys - 100
+        frame = np.full((h, w, 3), 30, np.float32)
+        frame[108:, 420:] = 120
+        on = np.abs(t) <= 13
+        frame[on] = body
+        for x, name in zip(centres, colours or ["green"] * len(centres)):
+            frame[on & (np.abs(xs - x) <= 5)] = COLOURS_BGR[name]
+        # Bluer in some places than in others
+        frame[on] += (np.sin(xs[on] / 40)[:, None] * [10, 0, -4])
+        frame[(xs < 290) & (np.abs(t) <= 19)] = (130, 50, 70)
+        # The upper half is in shadow
+        frame[on] *= (0.8 + 0.35 * (t[on] > 0))[:, None]
+        near = np.exp(-((xs - 385) / patch) ** 2)
+        shine = (60 + glare * near) * np.exp(-((t - 1) / (2.0 + 2.5 * near)) ** 2)
+        frame[on] += shine[on][:, None]
+        noise = np.random.default_rng(seed).normal(0, 3, frame.shape)
+        return cv2.GaussianBlur(np.clip(frame * light + noise, 0, 255).astype(np.uint8),
+                                (0, 0), 0.8)
+
+    def test_reflection_cutting_through_the_stripes(self):
+        g = dict(area=dict(x=0, y=40, width=800, height=120),
+                 roi=dict(x=344, y=85, width=81, height=31), body="grey", colour="green", count=3)
+        for glare in (60, 170, 230):
+            for patch in (25, 90):
+                with self.subTest(glare=glare, patch=patch):
+                    def shot(*a, **k):
+                        return self.cut_by_glare(*a, glare=glare, patch=patch, **k)
+                    found, _ = stripes.read_group(shot(), g["roi"], g["area"])
+                    self.assertEqual((found["seen_colour"], found["count"]), ("green", 3))
+                    self.check.teach("part", [shot(seed=i) for i in range(5)],
+                                     [dict(g, roi=found["roi"])])
+                    good = [shot(seed=9), shot((366, 392, 415), seed=10),
+                            shot((560, 586, 609), seed=11), shot(light=0.9, seed=12)]
+                    for frame in good:
+                        result = self.check.inspect("part", frame)
+                        self.assertTrue(result.ok, result.error)
+                    for bad in (shot((360, 386)), shot((360, 409)), shot((334, 360, 386, 409)),
+                                shot(()), shot(colours=["green", "orange", "green"])):
+                        result = self.check.inspect("part", bad)
+                        self.assertEqual(result.judgement, "NG", result.error)
+                    # White paint can be burnt out by the lamp: then it is ERROR
+                    white = shot(colours=["green", "white", "green"])
+                    self.assertFalse(self.check.inspect("part", white).ok)
+
+    def test_every_stripe_painted_wrong(self):
+        self.check.teach("part", self.dark_slot(), [self.slot_group()])
+        for colour in ("green", "blue", "yellow"):
+            result = self.check.inspect("part", self.dark_slot(colours=[colour] * 3, seed=1))
+            self.assertEqual((result.judgement, result.count), ("NG", 3), result.error)
+
     def test_a_bench_without_a_cable_is_never_ok_or_ng(self):
         self.check.teach("part", self.dark_slot(), [self.slot_group()])
         for light in (150, 24):
@@ -390,6 +451,14 @@ class StripeCheckTests(unittest.TestCase):
             frame = np.roll(self.dark_slot((570, 596, 622), bench=(150, 150), seed=1), shift, axis=0)
             result = self.check.inspect("part", frame)
             self.assertTrue(result.ok, result.error)
+
+    def test_pictures_a_part_could_not_be_taught_from_are_kept(self):
+        g = group(width=60)
+        with self.assertRaises(ValueError):
+            self.check.teach("part", [cable(), cable(seed=1)], [g])
+        kept = Path(stripes.FAILED_READ_DIR)
+        self.assertEqual(len(list(kept.glob("teach_*.png"))), 2)
+        self.assertIn("cuts through", json.loads((kept / "teach.json").read_text())["error"])
 
     def test_reteaching_keeps_the_old_check_s_recipe(self):
         path = Path(self.check._model_path("part"))
