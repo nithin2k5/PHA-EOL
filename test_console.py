@@ -24,7 +24,7 @@ import ui
 from plc_address import bit_address
 
 # Each camera checks the stripes on the cable, the part in the fixture, or
-# both, camera 1 can measure the cable's lengths too, and both cameras'
+# both, and can measure the cable's cap and foam too, and both cameras'
 # pictures are kept with each test. Without OpenCV the console still runs,
 # camera 2 shows OFF and no pictures are kept.
 try:
@@ -111,6 +111,11 @@ class LiveCameraView(tk.Frame):
     """
 
     REFRESH_MS = 80
+    # A camera has at most this many checks (stripes, object, optical); the
+    # lines are always there, so the window keeps its shape
+    READING_LINES = 3
+    READING_INK = {"PASS": '#006400', "NG": '#C00000', "ERROR": '#B35900'}
+    READING_IDLE = '#606060'
 
     def __init__(self, parent, height, font, idle_fill):
         super().__init__(parent, bg='black')
@@ -122,6 +127,15 @@ class LiveCameraView(tk.Frame):
         self.strip = tk.Label(self, text="STATUS", bg=idle_fill, fg='black',
                               font=(font, 12, 'bold'))
         self.strip.pack(fill="x")
+        # What each check found, a line each, e.g. "OPTICAL PASS  A 45.02  B 18.10"
+        self.reading_lines = []
+        for _ in range(self.READING_LINES):
+            line = tk.Label(self, text="", bg='white', fg=self.READING_IDLE, anchor='w',
+                            font=(font, 8, 'bold'), padx=3, pady=0, bd=0,
+                            width=1)     # a long reason is cut, not made room for
+            line.pack(fill="x")
+            self.reading_lines.append(line)
+        self.readings = []
         self.stream = None
         self.held = None
         self.photo = None
@@ -131,6 +145,20 @@ class LiveCameraView(tk.Frame):
 
     def set_status(self, text, fill):
         self.strip.configure(text=text, bg=fill)
+
+    def set_readings(self, readings):
+        """Show what each check found: (name, verdict, text) each, the
+        verdict "" for one that hasn't run."""
+        self.readings = list(readings)
+        for i, line in enumerate(self.reading_lines):
+            name, verdict, text = self.readings[i] if i < len(self.readings) else ("", "", "")
+            line.configure(text=" ".join(t for t in (name, verdict, text) if t),
+                           fg=self.READING_INK.get(verdict, self.READING_IDLE))
+
+    def dim_readings(self):
+        """Grey the readings: they are the last cable's, not the next one's."""
+        for line in self.reading_lines:
+            line.configure(fg=self.READING_IDLE)
 
     def set_stream(self, stream, note="Camera not set up"):
         """Show this camera stream; with None, show `note` instead."""
@@ -1024,8 +1052,9 @@ class EOLTesterGUI:
             return box
 
         # Each camera live, its verdict underneath. Camera 1 looks for
-        # missing parts (its verdict comes from the PLC); camera 2 checks the
-        # stripes on the cable, judged by the app itself.
+        # missing parts, judged by the PLC unless the part has a check taught
+        # on it; camera 2 is judged by the app itself. Under the verdict, what
+        # each check taught for the part found.
         live_height = round(self.LIVE_HEIGHT * self.image_scale)
         self.cam1_view = LiveCameraView(group(0, "CAMERA 1"), live_height, self.FONT, self.SKY)
         self.cam1_view.pack(fill="both", expand=True, padx=6, pady=(0, 6))
@@ -1944,6 +1973,31 @@ class EOLTesterGUI:
         else:
             view.set_status("OFF", self.SILVER)
 
+    def show_taught_checks(self, number):
+        """Say under a camera which checks it will run on the loaded part, so
+        a part nobody taught is seen before it is tested."""
+        view = self.camera_view(number)
+        if stripe_check is None or not self.partNumber or not self.camera_check_on(number):
+            view.set_readings([])
+            return
+        try:
+            names = [name for name, _ in self.taught_checks(number, self.partNumber)]
+        except Exception as e:
+            view.set_readings([("", "ERROR", str(e))])
+            return
+        view.set_readings([(name, "", "ready") for name in names]
+                          or [("", "", "Nothing taught for this part")])
+
+    @staticmethod
+    def reading_of(name, result, verdict, error):
+        """One check's line under its camera: what it measured or saw, else why not."""
+        if name == "OPTICAL" and getattr(result, "a_mm", None) is not None \
+                and result.b_mm is not None:
+            return name, verdict, f"A {result.a_mm:.2f}  B {result.b_mm:.2f}"
+        if name == "OBJECT" and result is not None and verdict != "ERROR":
+            return name, verdict, f"{result.match_score:.0%}"
+        return name, verdict, getattr(result, "seen", "") or error or ""
+
     def set_camera_status(self, number, result):
         """Show a camera's verdict: PASS, NG, ERROR, OFF or CHECKING."""
         fills = {"PASS": '#00FF00', "NG": '#FF0000', "ERROR": '#FFA500',
@@ -2052,14 +2106,14 @@ class EOLTesterGUI:
         """Run each of a camera's checks on the part, on the worker thread.
 
         Returns what the camera found: its verdict, why, its picture with what
-        each check found drawn on it, the picture's saved path, and whether a
-        stripe check found no cable. The camera passes when every check
+        each check found drawn on it, the picture's saved path, each check's
+        reading, and whether a stripe check found no cable. The camera passes when every check
         passes; it is NG when one finds a wrong part, and ERROR when one
         couldn't judge it. With no cable in the fixture it is ERROR whatever
         else was found, as there is no part to judge.
         """
         tag = f"CAM{number}"
-        found = {"verdict": "ERROR", "problems": [], "seen": [], "frame": None,
+        found = {"verdict": "ERROR", "problems": [], "seen": [], "readings": [], "frame": None,
                  "image": None, "no_cable": False}
         verdicts, pictures = [], []
         for name, check in checks:
@@ -2071,6 +2125,7 @@ class EOLTesterGUI:
                 error = result.error
             verdict = self.verdict_of(result) if result else "ERROR"
             verdicts.append(verdict)
+            found["readings"].append(self.reading_of(name, result, verdict, error))
             if verdict != "PASS":
                 found["problems"].append(f"{name} {verdict}: {error}")
             if result is None:
@@ -2156,6 +2211,8 @@ class EOLTesterGUI:
         for number in (1, 2):
             if checks[number]:
                 self.set_camera_status(number, "CHECKING")
+                self.camera_view(number).set_readings(
+                    [(name, "", "...") for name, _ in checks[number]])
         out = {}
 
         def work():
@@ -2194,6 +2251,9 @@ class EOLTesterGUI:
                     continue
                 verdicts[number] = found[number].get("verdict", "ERROR")
                 self.set_camera_status(number, verdicts[number])
+                self.camera_view(number).set_readings(
+                    found[number].get("readings")
+                    or [("", "ERROR", "; ".join(found[number].get("problems", [])))])
                 if verdicts[number] != "PASS":
                     problems.append(f"Camera {number} {verdicts[number]}: "
                                     + "; ".join(found[number].get("problems", [])))
@@ -2214,8 +2274,13 @@ class EOLTesterGUI:
             else:
                 ng = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
                       if verdicts.get(n) == "NG"]
+                error = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
+                         if verdicts.get(n) == "ERROR"]
                 if ng:
                     self.show_camera_ng_popup(ng)
+                elif error:
+                    # It fails the cable as well, so it is shown as plainly
+                    self.show_camera_ng_popup(error, "ERROR")
             self.camera_checks_done = True
             then, self.after_camera_checks_do = self.after_camera_checks_do, None
             if then:
@@ -3572,6 +3637,8 @@ class EOLTesterGUI:
                 # Store part information
                 self.current_alc_code = alc_code
                 self.partNumber = model_result['MM_PART_NUMBER']
+                for number in (1, 2):
+                    self.show_taught_checks(number)
                 self.modelName = model_result['MM_MODEL_NAME'] 
                 self.vendorCode = model_result['MM_VENDOR_CODE'] or ""
                 self.eoNumber = model_result['MM_EO_NUMBER'] or ""
@@ -5110,6 +5177,7 @@ class EOLTesterGUI:
         if hasattr(self, 'cam1_view'):
             self.show_camera_idle(1)
             self.cam1_view.resume()
+            self.cam1_view.dim_readings()
         self.cam2Result = ""
         self.cam1Image = self.cam2Image = None
         # The next test checks its part afresh
@@ -5119,6 +5187,7 @@ class EOLTesterGUI:
         if hasattr(self, 'cam2_view'):
             self.show_camera_idle(2)
             self.cam2_view.resume()
+            self.cam2_view.dim_readings()
 
     def reset_measurements(self):
         """Zero the readings so the next test's peaks start from nothing."""
