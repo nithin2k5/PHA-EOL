@@ -47,6 +47,7 @@ class AxialProfiles:
     # where the part's outline is hidden the traced line can stray off it
     strip_straight: np.ndarray | None = None
     straight_half: int = 0  # its rows either side of the axis
+    bend: np.ndarray | None = None  # the traced centre line off that axis
 
     @property
     def length(self) -> int:
@@ -307,4 +308,5 @@ def compute_profiles(gray: np.ndarray, lab: np.ndarray, axis: Axis, cfg: Detecti
         core_lightness=core_l,
         strip_straight=straight,
         straight_half=straight_half,
+        bend=bend,
     )

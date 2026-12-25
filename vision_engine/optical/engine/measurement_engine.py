@@ -18,10 +18,11 @@ import numpy as np
 from .boundary_detector import compute_profiles
 from .calibration import CalibrationData, CalibrationError
 from .cap_detector import SURE_MATCH, cap_from_match, detect_cap
-from .cap_reference import CapReference, CapSearch
+from .cap_reference import POOR_MATCH, CapReference, CapSearch
 from .component_detector import Axis, ComponentDetector, DetectionError
 from .config import AppSettings, ToleranceSettings
-from .foam_detector import analyse_foam, foam_in_box, pick
+from .foam_detector import analyse_foam, foam_candidate, pick
+from .foam_finder import find_foam, teach_foam
 from .image_processor import ImageProcessor, roi_to_pixels, to_bgr
 from .image_validator import check_image_size, check_quality, validate_boundaries
 
@@ -140,13 +141,18 @@ class MeasurementEngine:
         if not refs:
             self._detect_with(prep, roi, res, None)
             return
-        search = CapSearch(prep.corrected, roi, cfg)
         matches, last_err = [], None
-        for ref in refs:
-            try:
-                matches.append(search.find(ref))
-            except DetectionError as e:
-                last_err = e
+        # Near where the cap was taught first; it is there on nearly every part
+        near = self._near_cap(roi)
+        for area in ([near] if near else []) + [roi]:
+            search = CapSearch(prep.corrected, area, cfg)
+            for ref in refs:
+                try:
+                    matches.append(search.find(ref))
+                except DetectionError as e:
+                    last_err = e
+            if any(m.score >= max(POOR_MATCH, m.least) for m in matches):
+                break
         if not matches:
             raise last_err
         matches.sort(key=lambda m: m.score, reverse=True)
@@ -178,6 +184,17 @@ class MeasurementEngine:
                 last_err = e
                 res.details, res.warnings, res.axis, res.points = details, warnings, None, None
         raise last_err
+
+    def _near_cap(self, roi):
+        """The part of ``roi`` round the cap's taught place, or None."""
+        box = self.cap_place
+        if not box:
+            return None
+        x0, y0, w, h = box["x"], box["y"], box["width"], box["height"]
+        size = max(w, h)
+        near = (max(roi[0], int(x0 - size)), max(roi[1], int(y0 - size)),
+                min(roi[2], int(x0 + w + size)), min(roi[3], int(y0 + h + size)))
+        return near if near[2] - near[0] > w and near[3] - near[1] > h else None
 
     def _in_place(self, match) -> bool:
         """True if the match lies where the cap was taught, across the cable."""
@@ -228,19 +245,21 @@ class MeasurementEngine:
         if foam is not None:
             res.details.update(foam_score=foam.score, foam_threshold=foam.threshold)
         # Where a foam box was taught, the foam is found by how it looks
-        # there (see foam_in_box), not by its width: what lies behind the
+        # there (see foam_finder), not by its width: what lies behind the
         # cable can make it look as thick as the foam well past the foam's
         # ends, and a length measured from that is wrong
-        taught = None if box is None else foam_in_box(prof, box, w_base, cfg, (self.foam or {}).get("look"))
+        taught = None if box is None else self._taught_foam(prof, box, w_base, s_tail)
         if box is not None:
+            if taught is None and (self.foam or {}).get("box"):
+                raise DetectionError("The foam was not found in its box: draw the box round the whole foam, "
+                                     "a little past both ends, with the cable in view on both sides of it.")
             if taught is None:
                 raise DetectionError("The foam was not found where it was taught: check that the part "
                                      "lies in the fixture as taught and the foam is in view.")
             # Kept with the part when it is taught, to find the foam again
             res.details.update(foam_method="look", foam_box_from_tip=[
                 round(box[0] - s_tip, 1), round(box[1] - s_tip, 1), round(box[2], 1), round(box[3], 1)],
-                foam_look={"look": taught.look, "half": round(taught.width, 1),
-                           "grain": taught.grain})
+                foam_look=taught.model)
         if taught is None and not foam.candidates:
             raise DetectionError("Foam section not found completely inside the region of interest. "
                                  "Check the ROI, lighting and the foam detection settings.")
@@ -256,7 +275,7 @@ class MeasurementEngine:
             if cand is None:
                 raise DetectionError("No foam found after the cap inside the region of interest.")
             cap = cap_from_match(prof, s_tip, s_tail, cand.start, w_base, cfg, expected,
-                                 match.score)
+                                 match.score, (self.foam or {}).get("tip_offset"))
         for c in ([] if match is not None else foam.candidates):
             try:
                 cap = detect_cap(prof, c.start, w_base, cfg, expected)
@@ -274,6 +293,8 @@ class MeasurementEngine:
             # cable's outline is hidden that strays off the part
             for k, s in (("P2", s2), ("P3", s3)):
                 res.points[k] = tuple(axis.point(s, cand.centre_t - float(axis.offset(s))))
+        if s_tip is not None:
+            res.details.update(tip_offset=round(float(s1 - s_tip), 2))    # kept when taught
         res.details.update(s=(s1, s2, s3), cap_thick_section=cap.thick_section, cap_method=cap.method)
         if cap.plausible is False:
             res.warnings.append("No cap edge was found at a position consistent with the cap limits; "
@@ -325,6 +346,20 @@ class MeasurementEngine:
                           f"{cfg.min_confidence:.0%}. Use manual correction or improve the image.")
         res.errors.extend(errors)
         res.accepted = not errors
+
+    def _taught_foam(self, prof, box, w_base: float, s_tail: float):
+        """The foam of a part taught with a foam box, or None: by its taught
+        surface; when teaching, or for a part taught before that was kept,
+        by what is in the box."""
+        model = (self.foam or {}).get("look") or {}
+        if model.get("foam"):
+            found = find_foam(prof, model, s_tail, self.cfg)
+        else:
+            found = teach_foam(prof, box, w_base, s_tail, self.cfg)
+            half = model.get("half")
+            if found is not None and half and abs(found.half / half - 1.0) > 0.25:
+                found = None
+        return None if found is None else foam_candidate(prof, found, w_base, self.cfg)
 
     def _foam_hint(self, axis: Axis, s_tip: float | None) -> tuple[float, float] | None:
         """Where the foam was taught, from P2 to P3 along ``axis``, or None."""

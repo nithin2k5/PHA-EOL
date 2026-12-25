@@ -43,6 +43,12 @@ from .config import DetectionSettings
 # Context kept around the taught box: the tip's end face lies on the box edge,
 # and an edge on the border of an image cannot be measured.
 CONTEXT_PX = 6
+# Only the rows about the cap's middle are matched: this share of the taught
+# box's height either side, and at most this share of its length. A fixture's
+# blocks close beside the cap would come into the box otherwise, and they don't
+# move with it: a cap a few pixels from where it was taught then matches badly,
+# or is pulled back towards them.
+CORE_HEIGHT, CORE_LENGTH = 0.42, 0.13
 
 
 @dataclass
@@ -294,6 +300,17 @@ def _resize(t: np.ndarray, f: float) -> np.ndarray:
     return cv2.resize(t, (w, h), interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_LINEAR)
 
 
+def _core(tmpl: np.ndarray, angle_deg: float) -> np.ndarray:
+    """The rows of a taught cap's outline about its middle, along the cable."""
+    along = abs(math.cos(math.radians(angle_deg))) > 0.5
+    height, length = tmpl.shape[:2] if along else tmpl.shape[1::-1]
+    c = max(3, int(round(min(CORE_HEIGHT * height, CORE_LENGTH * length))))
+    lo, hi = max(0, int(round(height / 2.0)) - c), min(height, int(round(height / 2.0)) + c + 1)
+    # The same either side, so its middle stays where it was
+    cut = min(lo, height - hi)
+    return tmpl[cut:height - cut] if along else tmpl[:, cut:height - cut]
+
+
 class CapSearch:
     """Search of one image region for taught caps. The region's outline map
     and its rotated, reduced copies are shared by all the caps searched."""
@@ -374,7 +391,10 @@ class CapSearch:
             pad = int(round(ref.pad * base))
             tmpl0 = outline_map(rimg, self.noise, cfg.expected_angle_deg)
             if pad:
-                tmpl0 = np.ascontiguousarray(tmpl0[pad:-pad, pad:-pad])
+                tmpl0 = tmpl0[pad:-pad, pad:-pad]
+        full = tmpl0.shape[:2]
+        if kind == "outline":
+            tmpl0 = np.ascontiguousarray(_core(tmpl0, cfg.expected_angle_deg))
         crop = self._map(kind)
         th, tw = tmpl0.shape[:2]
         if th >= crop.shape[0] or tw >= crop.shape[1]:
@@ -456,8 +476,9 @@ class CapSearch:
             return inv @ np.array([pt[0], pt[1], 1.0]) + off
 
         tip, tail = back(mid - 0.5 * L * u), back(mid + 0.5 * L * u)
-        corners = np.array([back(p) for p in ((l2[0], l2[1]), (l2[0] + w2, l2[1]),
-                                              (l2[0] + w2, l2[1] + h2), (l2[0], l2[1] + h2))])
+        # Shown as it was drawn, not only the rows matched
+        ex, ey = 0.5 * sc * full[1], 0.5 * sc * full[0]
+        corners = np.array([back(mid + np.array(d)) for d in ((-ex, -ey), (ex, -ey), (ex, ey), (-ex, ey))])
         return CapMatch(float(max(score, 0.0)), tip, tail, float(a), float(sc), corners, least)
 
 

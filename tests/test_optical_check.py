@@ -30,7 +30,7 @@ SIDES = {"left": None, "top": cv2.ROTATE_90_CLOCKWISE, "right": cv2.ROTATE_180,
 
 
 def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0, seed=0,
-          grey_foam=False, foam_end=FOAM[1]):
+          grey_foam=False, foam_end=FOAM[1], foam_start=FOAM[0], slot=False):
     """A grey cable with a cap turned `turn` degrees at its sleeve, in a
     fixture with bright blocks either side of the cap, and a foam."""
     rng = np.random.default_rng(seed)
@@ -40,14 +40,16 @@ def scene(turn=0.0, cap=(150, 60, 110), out=0, foam=True, blocks=True, gain=1.0,
         img[:, 40:150] = 16
         img[75:225, 150:300] = 16
         img[75:118, 155:290] = img[182:225, 155:290] = 215
+    if slot:
+        img[60:146, 690:940] = 6        # a black slot behind the foam's end and the cable
     cv2.line(img, (60, 150), (170, 150), (190, 190, 190), 3)                       # wire
     cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 140), (W, 160), (95, 80, 75), -1)     # cable
     cv2.rectangle(img, (int(SLEEVE[0]) - 10 - out, 146), (W, 149), (150, 135, 130), -1)
     if foam:
-        size = (52, foam_end - FOAM[0], 1)
+        size = (52, foam_end - foam_start, 1)
         # As dark and as light as the cable, if grey: only its grain differs
         texture = 107 + rng.normal(0, 45, size) if grey_foam else 45 + rng.normal(0, 14, size)
-        img[124:176, FOAM[0]:foam_end] = texture
+        img[124:176, foam_start:foam_end] = texture
     if cap is not None:
         layer, mask = np.zeros_like(img), np.zeros((H, W), np.float32)
         x0, x1 = int(TIP[0]), int(SLEEVE[0])
@@ -88,12 +90,12 @@ class OpticalCheckTest(unittest.TestCase):
         self.addCleanup(setattr, optical_check, "_MODELS_ROOT", root)
         self.code = None
 
-    def teach(self, side="left", **kw):
+    def teach(self, side="left", cap_box=CAP_BOX, foam_box=FOAM_BOX, **kw):
         self.code = SIDES[side]
         self.check = optical_check.OpticalCheck("cam1")
         frame = self.turned_picture(scene(**kw))
         self.check.save_scale(frame, [(20, 20), (220, 20)], 20.0)
-        boxes = [rotated_box(b, self.code) for b in (ROI, CAP_BOX, FOAM_BOX)]
+        boxes = [rotated_box(b, self.code) for b in (ROI, cap_box, foam_box)]
         _, result = self.check.teach("part", [frame], boxes[0], boxes[1], side, LIMITS, boxes[2])
         self.assertTrue(result.ok, result.error)
 
@@ -153,6 +155,33 @@ class OpticalCheckTest(unittest.TestCase):
             self.assertEqual(result.judgement, "NG", result.error)
             self.assertAlmostEqual(result.b_mm, (end - FOAM[0]) * MM_PER_PX, delta=0.5)
         self.assertFalse(self.inspect(foam=False).ok)
+
+    def test_boxes_drawn_by_hand(self):
+        """Loose, tight and a little inside: the foam and the cap are the same."""
+        for foam_box in (dict(x=560, y=100, width=260, height=100), dict(x=600, y=124, width=180, height=52),
+                         dict(x=608, y=127, width=164, height=46)):
+            for cap_box in (CAP_BOX, dict(x=147, y=121, width=130, height=58)):
+                self.teach(cap_box=cap_box, foam_box=foam_box)
+                for kw in (dict(), dict(turn=7), dict(gain=0.7)):
+                    self.assert_good(self.inspect(**kw), (foam_box, cap_box, kw))
+
+    def test_foam_away_from_where_it_was_taught_is_measured(self):
+        for slot in (False, True):
+            self.teach(slot=slot)
+            self.assert_good(self.inspect(slot=slot), slot)
+            for start, end in ((540, 720), (660, 840), (640, 740)):
+                result = self.inspect(slot=slot, foam_start=start, foam_end=end)
+                self.assertEqual(result.judgement, "NG", result.error)
+                self.assertAlmostEqual(result.a_mm, (start - TIP[0]) * MM_PER_PX, delta=0.5)
+                self.assertAlmostEqual(result.b_mm, (end - start) * MM_PER_PX, delta=0.5)
+            self.assertEqual(self.inspect(slot=slot, foam=False).judgement, "ERROR")
+
+    def test_foam_box_without_the_foam_is_refused(self):
+        for box in (dict(x=380, y=114, width=160, height=72), dict(x=640, y=114, width=80, height=72)):
+            with self.assertRaises(ValueError, msg=box):
+                self.teach(foam_box=box)
+        with self.assertRaises(ValueError):
+            self.teach(foam=False)
 
     def test_scale_comes_from_two_points_in_any_direction(self):
         check = optical_check.OpticalCheck("cam1")

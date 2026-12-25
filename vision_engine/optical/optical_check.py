@@ -28,14 +28,16 @@ Methodology:
     part: on the line the cap is found by its shape, so the same cap design
     in another colour is found too. It may be turned at its sleeve: A is then
     measured along the cap and on along the cable. A box drawn round the foam is kept too,
-    as distances from the cap's tip, with how the foam looked in it.
+    as distances from the cap's tip, with how the foam's surface and the
+    cable's looked.
   - Inspect: a few camera frames are averaged and measured in the inspection
-    area. The foam is found by its look in the taught box, moved with the
-    cap: not by its width, which a dark slot behind the cable can make look
+    area. The cable is followed from the cap on, and the foam is the stretch
+    of it that looks like the taught foam, with cable on both sides, wherever
+    it lies: not by its width, which a dark slot behind the cable can make look
     as thick as the foam well past its ends. OK when A and B are both within
     their limits, NG when either is out, ERROR when the cap or the foam can't
-    be found or measured reliably, or what is in the foam box doesn't look
-    like the taught foam (no foam, or the part far from where it was taught).
+    be found or measured reliably, or nothing along the cable looks like
+    the taught foam.
 """
 import json
 import os
@@ -512,11 +514,12 @@ class OpticalCheck:
             model["foam_offsets_px"] = [round(s2 - s1, 1), round(s3 - s1, 1)]
             # The box from the cap's tip, and how the foam looked in it: on
             # the line the foam is found there by its look (see
-            # engine.foam_detector.foam_in_box)
+            # engine.foam_finder)
             d = result.inspection.details
             if d.get("foam_box_from_tip"):
                 model["foam_box_from_tip_px"] = d["foam_box_from_tip"]
                 model["foam_look"] = d["foam_look"]
+                model["tip_offset_px"] = d["tip_offset"]
         self.save_model(model)
         return model, result
 
@@ -578,6 +581,7 @@ def line_foam(model: dict) -> Optional[dict]:
     if model.get("foam_box_from_tip_px"):
         foam["box_from_tip"] = model["foam_box_from_tip_px"]
         foam["look"] = model.get("foam_look")
+        foam["tip_offset"] = model.get("tip_offset_px")
     elif model.get("foam_box"):
         foam["box"] = model["foam_box"]
     return foam or None

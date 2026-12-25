@@ -146,8 +146,10 @@ SURE_MATCH_CONTRAST = 0.45  # ... and what a sure match is worth, its end face f
 
 def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: float, w_base: float,
                    cfg: DetectionSettings, expected_px: tuple[float, float] | None = None,
-                   score: float = 0.0) -> CapDetection:
-    """P1 from a taught-cap match: refine the tip on its end face."""
+                   score: float = 0.0, tip_offset: float | None = None) -> CapDetection:
+    """P1 from a taught-cap match: refine the tip on its end face. With
+    ``tip_offset``, how far from the match's tip that was on the part taught,
+    P1 lies that far from it: another edge of the fixture may be nearer now."""
     if s_tail > s_tip:
         lo_s, hi_s = s_tip, s_tail
     else:
@@ -172,6 +174,8 @@ def cap_from_match(p: AxialProfiles, s_tip: float, s_tail: float, foam_start: fl
     r_cap = float(np.median(hw[a:b][sel][thick])) if thick.any() else cfg.cap_width_ratio * w_base
     win = max(3, int(round(0.5 * w_base)))  # the match already places the tip within a few px
     start, face = refine_end_face(p, s_tip, 0.0, r_cap, win)
+    if tip_offset is not None:
+        start = s_tip + tip_offset
     body = ok & (hw >= cfg.body_width_ratio * w_base)
     body_signal = smooth(np.where(body, hw, 0.0), 3)
     contrast = step_contrast(body_signal, start, max(4, int(round(3 * w_base))), rising=True)

@@ -12,17 +12,16 @@ found in the profile is tried as the conduit, thinnest first, and the first
 one that gives a foam candidate followed by conduit of that width is kept.
 
 Where a box was drawn round the foam when the part was taught, the foam is
-found by its look in that box instead (see foam_in_box): what lies behind
+found by its surface instead (see foam_finder): what lies behind
 the cable can make its width look like the foam's well past the foam.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-import cv2
 import numpy as np
 
-from .boundary_detector import (STRAIGHT_EXTRA, AxialProfiles, _face_peak, close_gaps, fill_gaps, nan_median_filter,
+from .boundary_detector import (AxialProfiles, close_gaps, fill_gaps, nan_median_filter,
                                 refine_end_face, refine_step, remove_short, runs, smooth, step_contrast)
 from .component_detector import DetectionError
 from .config import DetectionSettings
@@ -43,13 +42,11 @@ class FoamCandidate:
     width: float = 0.0  # its half-width, px
     support: int = 0  # columns its look was taken from (see match_look)
     spread: float = float("inf")  # how far those columns differ from its look, grey levels
-    # Found by its look in a taught box (see foam_in_box): its centre line's
+    # Found by its look in a taught box (see foam_finder): its centre line's
     # offset from the straight axis, where P2 and P3 lie; else None
     centre_t: float | None = None
-    # ...and its look there: the darkest and lightest tenth of its rows
-    look: list[float] | None = None
-    # ...and its grain, when its ends were found by that (see _ends_by_grain)
-    grain: float | None = None
+    # ...and what it was found by (see foam_finder), kept with a part taught
+    model: dict | None = None
 
 
 @dataclass
@@ -526,385 +523,28 @@ def pick(cands: list[FoamCandidate], after: float | None, w_base: float,
     return first_after(cands, after, w_base)
 
 
-# The rows compared, as a fraction of the foam's half-thickness about its
-# centre, and how far, in pixels, a column may lie off that centre
-BOX_LOOK_BAND = 0.5
-BOX_LOOK_SAG = 2
-# Of the rows compared in a column, the darkest and the lightest tenth
-BOX_LOOK_PERCENTILES = (10.0, 90.0)
-# A column is foam when it differs from the foam's look by at most this many
-# times the foam's own variation, or this many grey levels more
-BOX_LOOK_RATIO = 3.0
-BOX_LOOK_MARGIN = 15.0
-# ...and, judged against what lies past its ends, at most this many times
-BOX_LOOK_FAR = 12.0
-# A column plainly isn't foam this many times as far from its look as the
-# foam's own variation, when there is too little else along the cable to
-# go by (and BOX_LOOK_MARGIN grey levels more)
-BOX_LOOK_PLAIN = 6.0
-
-
-# A foam found differs from the taught foam's thickness by at most this
-# fraction, and from its look as _looks_taught allows
-TAUGHT_HALF_TOL = 0.2
-# Places across the cable tried for the taught foam
-MAX_OUTLINES = 8
-# How far the foam's centre may lie off its middle's at either end, as a share
-# of its half-thickness
-STRAIGHT_TOL = 0.5
-TAUGHT_LIGHT = 2.0
-TAUGHT_SHADE_TOL = 0.2
-# Grey levels added to both before comparing them, so a dark foam's look
-# isn't compared on a few levels of noise
-LOOK_FLOOR = 10.0
-# How far, as a fraction of the box's middle half, the foam found may fall
-# short of covering it
-MIDDLE_SLACK = 0.05
-# The box's middle half varies along it by at most this fraction of how far
-# the rest of the cable looks from it
-MIDDLE_UNEVEN = 0.25
-# Each end is put on the strongest change along the cable within this
-# fraction of the foam's half-thickness of where its look changes, if that
-# is this many times the changes round it
-FACE_WINDOW = 0.5
-FACE_OVER_BASE = 1.5
-# A foam's ends are found by its grain (see _ends_by_grain) when that is at
-# least GRAIN_LEAST grey levels per pixel and GRAIN_OVER_CABLE times the
-# cable's, read over GRAIN_BAND of the cable's thickness. A smooth black foam
-# is 2 to 4 times as grainy as its cable, a grey grainy one 5 to 14 times. A
-# part taught by its grain needs less of both (GRAIN_AS_TAUGHT), for pictures
-# softer or darker than the taught one.
-GRAIN_LEAST = 3.0
-GRAIN_OVER_CABLE = 4.0
-GRAIN_AS_TAUGHT = (1.0, 2.5)
-GRAIN_BAND = 0.7
-# The change at the foam's end face, over its grain, that is no grain itself
-FACE_OVER_GRAIN = 2.5
-# How far past the box drawn round it a taught foam may end, as a share of its
-# half-thickness: the box is drawn a little past both ends
-BOX_ENDS_TOL = 0.25
-# The foam's outline is at least this many times as strong an edge as the
-# median across the rows searched for it
-OUTLINE_OVER_TEXTURE = 1.5
-
-
-def _outline_in_box(strip: np.ndarray, c0: int, a: int, b: int, t0: float,
-                    t1: float, taught_half: float | None = None) -> list[tuple[float, float]]:
-    """(centre t, half-thickness) of the foam across the box, from its top
-    and bottom outlines along the box's middle columns ``a``..``b``; the
-    clearest first, none when two aren't seen. With ``taught_half`` only
-    outlines as far apart as the taught foam's, looked for further off the
-    box: the box is kept from the cable's straight line, and where that runs
-    depends on how the cable happens to bend. The outlines are the two strongest edges across
-    the cable at least half the box's height apart, in the box or a little
-    past it: the box is drawn round the foam, if not exactly."""
-    n_rows = strip.shape[0]
-    gy = np.abs(cv2.Sobel(cv2.GaussianBlur(strip[:, a:b], (0, 0), 1.0), cv2.CV_32F, 0, 1, ksize=3) / 8.0)
-    g = np.median(gy, axis=1)
-    pad = 0.15 * (t1 - t0) if not taught_half else max(0.15 * (t1 - t0), STRAIGHT_EXTRA)
-    r0 = max(1, int(np.floor(c0 + t0 - pad)))
-    r1 = min(n_rows - 2, int(np.ceil(c0 + t1 + pad)))
-    peaks = [r for r in range(r0, r1 + 1) if g[r] >= g[r - 1] and g[r] >= g[r + 1]]
-    apart = 0.5 * (t1 - t0)
-    pairs = [(min(g[i], g[j]), i, j) for i in peaks for j in peaks if j - i >= apart
-             and (not taught_half or abs(0.5 * (j - i) / taught_half - 1.0) <= TAUGHT_HALF_TOL)]
-    # Each a clear edge, above the foam's own texture and shading and what
-    # lies either side of it
-    least = OUTLINE_OVER_TEXTURE * float(np.median(g[r0:r1 + 1]))
-    pairs = sorted((p for p in pairs if p[0] >= least), reverse=True)
-    outlines = [(0.5 * (i + j) - c0, 0.5 * (j - i)) for _, i, j in pairs]
-    if not taught_half:
-        return outlines[:1]
-    # One for each place across the cable, the nearest to the taught foam's
-    # thickness: a slot's edges make many pairs hardly apart
-    places: list[tuple[float, float]] = []
-    for c, half in sorted(outlines, key=lambda o: abs(o[1] - taught_half)):
-        if all(abs(c - q) > 0.15 * taught_half for q, _ in places):
-            places.append((c, half))
-    return places[:MAX_OUTLINES]
-
-
-def _looks_taught(look: np.ndarray, taught: list) -> bool:
-    """True if a foam's look (its darkest and lightest tenth) is the taught
-    foam's, in light that may be brighter or dimmer than at teach: its
-    lightest as bright within TAUGHT_LIGHT times, and its darkest the same
-    share of that within TAUGHT_SHADE_TOL. A plain cable over a light bench
-    has a lightest as bright as foam, but its darkest is the black cable."""
-    dark, light = (float(v) + LOOK_FLOOR for v in look)
-    t_dark, t_light = (float(v) + LOOK_FLOOR for v in taught)
-    if not 1.0 / TAUGHT_LIGHT <= light / t_light <= TAUGHT_LIGHT:
-        return False
-    return abs(dark / light - t_dark / t_light) <= TAUGHT_SHADE_TOL
-
-
-def foam_in_box(p: AxialProfiles, box: tuple[float, float, float, float], w_base: float,
-                cfg: DetectionSettings, taught: dict | None = None) -> FoamCandidate | None:
-    """The foam where it was taught, found by how it looks, or None.
-
-    ``box``: the taught foam box along the straight axis, (first s, last s,
-    top t, bottom t), drawn round the foam a little past both its ends.
-
-    The foam's width needs both of its outlines, and what lies behind the
-    cable can hide one of them well past the foam: a black slot in the bench
-    with the black cable along its edge measures as thick as the foam. Its
-    look doesn't change, though: the middle half of the box is foam on every
-    good part, so the foam's look is taken from there, on each picture.
-    Compared on the darkest and the lightest of the box's middle rows, the
-    foam differs from all round it: a thin black cable over a bench as light
-    as the foam shows in its darkest rows, a black slot in all of them.
-
-    Each end is where the look changes from the foam's to what lies past
-    it, put on the strongest change along the cable in the foam's rows.
-
-    ``taught``: the foam as found on the good part taught (its ``look`` and
-    ``half`` thickness). A box
-    without the foam in it, or with something else, can be just as even (a
-    plain stretch of cable over the bench); what's found there is the foam
-    only if it looks and measures like the taught foam.
-    """
-    strip = p.strip_straight
-    if strip is None:
-        return None
-    lo, hi, t0, t1 = box
-    a, b = int(np.ceil(lo + 0.25 * (hi - lo))), int(np.floor(hi - 0.25 * (hi - lo)))
-    if b - a < 5:
-        return None
-    for outline in _outline_in_box(strip, p.straight_half, a, b, t0, t1, (taught or {}).get("half")):
-        found = _foam_in_outline(p, box, outline, a, b, w_base, cfg, taught)
-        if found is not None:
-            return found
-    return None
-
-
-def _ends_by_grain(strip: np.ndarray, rc: int, half: float, w_base: float, a: int, b: int, lo: float,
-                   hi: float, least: tuple[float, float]) -> tuple[float, float, float] | None:
-    """(start, end, grain) of the foam from its grainy surface, or None when
-    it isn't clearly grainier than the cable.
-
-    A foam as grey as its cable can't be told from it by brightness, but its
-    surface changes all along it and a cable's doesn't. Only the rows the
-    cable itself fills past the foam (``w_base``, its half-width) are read,
-    so the bench beside it, grainy or not, has no say. ``rc``: the foam's
-    centre row; ``a``..``b``: columns that are foam; ``lo``..``hi``: its box;
-    ``least``: the grain it has to have, and how many times the cable's.
-    """
-    n = strip.shape[1]
-    band = max(2, int(min(GRAIN_BAND * w_base, 0.6 * half)))
-    rows = strip[max(0, rc - band): rc + band + 1]
-    raw = np.abs(cv2.Sobel(rows, cv2.CV_32F, 1, 0, ksize=3) / 8.0).mean(axis=0)
-    size = max(5, int(round(0.4 * half)) | 1)
-    level = cv2.blur(raw.reshape(1, -1).astype(np.float32), (size, 1), borderType=cv2.BORDER_REPLICATE).ravel()
-    # Medians: stripes and what the lamp or a bar behind the cable does to it
-    # are a few columns among many
-    foam = float(np.median(level[a:b]))
-    reach = max(4, int(round(half)))
-    past = np.concatenate([level[max(0, int(lo) - 6 * reach): max(0, int(lo) - reach)],
-                           level[min(n, int(hi) + reach): min(n, int(hi) + 6 * reach)]])
-    if len(past) < 5:
-        return None
-    cable = float(np.median(past))
-    if foam < least[0] or foam < least[1] * cable:
-        return None
-    # Halfway on a log scale: grain varies by its own size along the foam
-    grainy = close_gaps(level > np.sqrt(foam * max(cable, 0.5)), size)
-    mid = (a + b) // 2
-    run = next(((s0, e0) for s0, e0 in runs(grainy) if s0 <= mid < e0), None)
-    if run is None:
-        return None
-    side = max(4, int(round(0.4 * half)))
-    capped = np.minimum(raw, 1.5 * foam)    # one strong edge is not grain
-    total = np.concatenate([[0.0], np.cumsum(capped)])
-    face = cv2.GaussianBlur(raw.reshape(1, -1).astype(np.float32), (0, 0), 0.7).ravel()
-    ends = []
-    for at, sign in ((run[0], 1.0), (run[1], -1.0)):
-        # Where the grain on one side differs most from that on the other
-        x = np.arange(max(side, at - size), min(n - side, at + size + 1))
-        if len(x) == 0:
-            return None
-        step = sign * ((total[x + side] - total[x]) - (total[x] - total[x - side]))
-        at = int(x[int(np.argmax(step))])
-        # and there on its end face, if that shows. The cable can end in a
-        # dark line a few pixels before it: the foam's own is the stronger
-        near = max(3, int(round(0.3 * half)))
-        i0, i1 = max(1, at - near), min(n - 2, at + near)
-        j = i0 + int(np.argmax(face[i0:i1 + 1]))
-        ends.append(float(j) if face[j] >= FACE_OVER_GRAIN * foam else at - 0.5)
-    return ends[0], ends[1], round(foam, 2)
-
-
-def _foam_in_outline(p: AxialProfiles, box, outline: tuple[float, float], a: int, b: int, w_base: float,
-                     cfg: DetectionSettings, taught: dict | None) -> FoamCandidate | None:
-    """foam_in_box, for the foam's outline across the box (its centre and
-    half-thickness) along the box's middle columns ``a``..``b``."""
-    strip = p.strip_straight
-    n_rows, n = strip.shape
-    lo, hi = box[:2]
-    centre, half = outline
-    # Rows well inside its outline, the same on every part whatever lies
-    # behind the foam
-    h = max(2, int(BOX_LOOK_BAND * half))
-    rc = int(round(p.straight_half + centre))
-
-    def look(k):
-        r0, r1 = rc + k - h, rc + k + h + 1
-        if r0 < 0 or r1 > n_rows:
-            return None
-        return np.percentile(strip[r0:r1], BOX_LOOK_PERCENTILES, axis=0)
-
-    looks = {k: look(k) for k in range(-BOX_LOOK_SAG, BOX_LOOK_SAG + 1)}
-    looks = {k: v for k, v in looks.items() if v is not None}
-    if 0 not in looks:
-        return None
-    def unlike(cols: slice) -> np.ndarray | None:
-        """How far each column looks from the median of ``cols``, each a
-        little off the foam's centre for a cable that sags; no more, or the
-        rows compared could slide off a thin cable and miss it."""
-        if cols.stop - cols.start < 3:
-            return None
-        ref = np.median(looks[0][:, cols], axis=1)
-        d = np.full(n, np.inf, np.float32)
-        for v in looks.values():
-            d = np.minimum(d, np.abs(v - ref[:, None]).max(axis=0))
-        return nan_median_filter(d, 5)
-
-    reach = max(4, int(round(half)))
-    diff = unlike(slice(a, b))
-    own = float(np.median(diff[a:b]))
-    # What lies past each end of the foam, taken from the nearest columns
-    # either side that plainly aren't foam: a column is foam if it looks
-    # more like the foam than like those. The light can fall off along the
-    # foam, so how far it may differ from the middle's look isn't fixed; but
-    # plain cable, or a slot behind it, looks much more like what lies past
-    # the ends. The foam needn't lie where it was taught to the pixel, so
-    # those columns aren't taken at the box's ends.
-    # (halfway from the foam's look to what lies along the rest of the cable)
-    rest = np.ones(n, bool)
-    rest[max(0, int(np.floor(lo)) - reach): int(np.ceil(hi)) + reach + 1] = False
-    rest &= np.isfinite(diff)
-    elsewhere = float(np.median(diff[rest])) if rest.sum() >= 5 else BOX_LOOK_PLAIN * own
-    plainly_not = diff > max(0.5 * (own + elsewhere), own + BOX_LOOK_MARGIN)
-    foam_look = np.median(looks[0][:, a:b], axis=1)
-    if taught and taught.get("look") is not None and not _looks_taught(foam_look, taught["look"]):
-        return None     # doesn't look like the taught foam
-    slack = int(np.ceil(MIDDLE_SLACK * (b - a)))
-    # When teaching, by its grain where that is plain; on the line, the way
-    # it was taught. A part taught before grain was kept has none on record,
-    # and is not judged by it: marks on a bare cable could pass for grain
-    grain = None
-    if not taught:
-        grain = _ends_by_grain(strip, rc, half, w_base, a, b, lo, hi, (GRAIN_LEAST, GRAIN_OVER_CABLE))
-    elif taught.get("grain"):
-        grain = _ends_by_grain(strip, rc, half, w_base, a, b, lo, hi, GRAIN_AS_TAUGHT)
-        if grain is None:
-            return None     # the taught foam is grainy, and this isn't
-    if grain is not None:
-        start, end, level = grain
-        s0, e0 = max(0, int(np.ceil(start))), min(n, int(np.floor(end)) + 1)
-        if s0 <= cfg.edge_margin_px or e0 >= n - cfg.edge_margin_px:
-            return None     # runs out of the inspection area: not the whole foam
-    else:
-        level = None
-        if plainly_not[a + slack:b - slack].any() or own > MIDDLE_UNEVEN * elsewhere:
-            # The foam is one even cylinder: a box's middle half that doesn't
-            # look the same all along, or hardly more like itself than like the
-            # rest of the cable, isn't all foam, and its look not the foam's
-            return None
-        # (stretches at least the foam's half-thickness long: the foam's own
-        # darker end can pass for a few columns)
-        plain_runs = [(s0, e0) for s0, e0 in runs(plainly_not) if e0 - s0 >= max(3, reach)]
-        mid = (a + b) // 2
-        before = [r for r in plain_runs if r[1] <= mid]
-        after = [r for r in plain_runs if r[0] > mid]
-        past = []
-        if before:
-            e0 = before[-1][1]
-            past.append(unlike(slice(max(before[-1][0], e0 - reach), e0)))
-        if after:
-            s0 = after[0][0]
-            past.append(unlike(slice(s0, min(after[0][1], s0 + reach))))
-        past = [d for d in past if d is not None]
-        if past:
-            margin = np.minimum.reduce([d - diff for d in past])
-            # Nor anything unlike the foam and those both, by far
-            margin = np.minimum(margin, BOX_LOOK_FAR * max(own, 1.0) - diff)
-        else:
-            margin = max(BOX_LOOK_RATIO * own, own + BOX_LOOK_MARGIN) - diff
-        is_foam = close_gaps(margin > 0, max(3, int(0.5 * half)))
-        run = next(((s0, e0) for s0, e0 in runs(is_foam) if s0 <= mid < e0), None)
-        if run is None:
-            return None
-        s0, e0 = run
-        if s0 <= cfg.edge_margin_px or e0 >= n - cfg.edge_margin_px:
-            return None     # runs out of the inspection area: not the whole foam
-
-        def crossing(i: int, j: int) -> float:
-            """Where the margin falls to nothing, between column i (foam) and j."""
-            m0, m1 = float(margin[i]), float(margin[j])
-            f = 0.5 if not (np.isfinite(m0) and np.isfinite(m1)) or m0 == m1 else \
-                float(np.clip(m0 / (m0 - m1), 0, 1))
-            return i + (j - i) * f
-
-        start, end = crossing(s0, s0 - 1), crossing(e0 - 1, e0)
-        # On the strongest change along the cable in the foam's rows near there.
-        # The nearest isn't always the end: a foam's end is ragged, and where
-        # the cable goes into it there can be two changes a few pixels apart,
-        # the cable's end and the foam's; the nearer of the two would change
-        # with how the part lies, the stronger doesn't.
-        rows = strip[max(0, rc - h): rc + h + 1]
-        gx = np.abs(cv2.Sobel(cv2.GaussianBlur(rows, (0, 0), 0.7), cv2.CV_32F, 1, 0, ksize=3) / 8.0).mean(axis=0)
-        window = max(3, int(round(FACE_WINDOW * half)))
-        ends = []
-        for pos in (start, end):
-            i0, i1 = max(1, int(np.floor(pos - window))), min(n - 2, int(np.ceil(pos + window)))
-            if i1 <= i0:
-                ends.append(pos)
-                continue
-            j = i0 + int(np.argmax(gx[i0:i1 + 1]))
-            y0, y1, y2 = float(gx[j - 1]), float(gx[j]), float(gx[j + 1])
-            base = float(np.median(gx[max(0, i0 - 3 * window): i1 + 3 * window])) + 1e-6
-            if y1 < FACE_OVER_BASE * base or not (y1 >= y0 and y1 >= y2):
-                ends.append(pos)    # no clear end face: where the look changes
-                continue
-            denom = y0 - 2 * y1 + y2
-            ends.append(j + (float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) if denom else 0.0))
-        start, end = ends
-    if start > a + slack or end < b - slack:
-        # Its look was taken from the box's middle half, which this isn't
-        # all of: the foam lies too far from where it was taught to be told
-        # by that look
-        return None
-    if end - start < cfg.min_segment_px:
-        return None
-    if not taught and (start < lo - BOX_ENDS_TOL * half or end > hi + BOX_ENDS_TOL * half):
-        return None     # the box was drawn past both ends of the foam
-    if taught and taught.get("half"):
-        # A straight cylinder: its outline is as thick and as high at both
-        # ends as in the middle. A patch of the bench that looks like foam
-        # isn't, nor is the foam's edge where the cable lies too steeply
-        third = max(5, int(round(0.3 * (end - start))))
-        for i0 in (int(np.ceil(start)), int(np.floor(end)) - third):
-            if not any(abs(c - centre) <= STRAIGHT_TOL * half for c, _ in _outline_in_box(
-                    strip, p.straight_half, i0, i0 + third, centre - half, centre + half, half)):
-                return None
-    seen = np.zeros(n, bool)
-    seen[max(0, int(np.floor(start))): min(n, int(np.ceil(end)) + 1)] = True
+def foam_candidate(p: AxialProfiles, found, w_base: float, cfg: DetectionSettings) -> FoamCandidate:
+    """A foam found by its surface (foam_finder.Found), as a candidate."""
+    start, end = found.start, found.end
+    seen = np.zeros(p.length, bool)
+    seen[max(0, int(np.floor(start))): min(p.length, int(np.ceil(end)) + 1)] = True
     sig = smooth(seen.astype(float), 3)
-    span = max(3, min(int(round(0.5 * (end - start))), 2 * reach))
+    span = max(3, min(int(round(0.5 * (end - start))), int(2 * found.half)))
     # The cable goes on past the foam: measured as the conduit, or, along a
     # dark background, a line seen there
     after = _conduit_beside(p, end, w_base, cfg, after=True)
     if not after:
-        lo_a = int(np.ceil(end)) + 1
-        stretch = p.present[lo_a: lo_a + cfg.max_gap_px + 3 * max(6, int(round(3 * w_base)))]
+        lo = int(np.ceil(end)) + 1
+        stretch = p.present[lo: lo + cfg.max_gap_px + 3 * max(6, int(round(3 * w_base)))]
         after = stretch.size > 0 and float(stretch.mean()) >= LINE_AFTER_FRACTION
     return FoamCandidate(
-        start=float(start), end=float(end), strength=float(np.sum(diff[s0:e0] <= own * BOX_LOOK_RATIO)),
+        start=float(start), end=float(end), strength=float(found.score * (end - start)),
         contrast_start=step_contrast(sig, start, span, rising=True),
         contrast_end=step_contrast(sig, end, span, rising=False),
         conduit_after=bool(after),
         conduit_before=_conduit_beside(p, start, w_base, cfg, after=False),
-        seen=seen, width=half, support=b - a, spread=own, centre_t=centre,
-        look=[round(float(v), 1) for v in foam_look], grain=level)
+        seen=seen, width=found.half, support=int(end - start), centre_t=found.centre_t,
+        model=found.model)
 
 
 def analyse_foam(p: AxialProfiles, cfg: DetectionSettings, after: float | None = None,
