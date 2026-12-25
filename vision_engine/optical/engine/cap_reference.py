@@ -192,18 +192,24 @@ def edge_tensor(img: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return jxx, jxy, jyy
 
 
-def outline_along(tensor, noise: float, angle_deg: float) -> np.ndarray:
+def outline_along(tensor, noise: float, angle_deg: float, both: bool = True) -> np.ndarray:
     """As outline_map, for a cable running at ``angle_deg``, from the
     picture's edge_tensor: change along the cable (edges across it) and
     change across it (edges along it). At the taught cap's own direction it
-    is outline_map's, near enough (the same where that is 0 or 90 deg)."""
+    is outline_map's, near enough (the same where that is 0 or 90 deg).
+    Without ``both`` the second is left empty: the search only uses the first."""
     jxx, jxy, jyy = tensor
     a = np.deg2rad(angle_deg)
     c, s = float(np.cos(a)), float(np.sin(a))
     across = cv2.sqrt(cv2.max(jxx * (c * c) + jxy * (2 * c * s) + jyy * (s * s), 0.0))
-    along = cv2.sqrt(cv2.max(jxx * (s * s) - jxy * (2 * c * s) + jyy * (c * c), 0.0))
     k = max(1.0, OUTLINE_NOISE_FACTOR * noise)
-    out = np.dstack([np.log1p(across / k), np.log1p(along / k)])
+    first = np.log1p(across / k)
+    if both:
+        along = cv2.sqrt(cv2.max(jxx * (s * s) - jxy * (2 * c * s) + jyy * (c * c), 0.0))
+        second = np.log1p(along / k)
+    else:
+        second = np.zeros_like(first)
+    out = np.dstack([first, second])
     return cv2.GaussianBlur(out, (0, 0), OUTLINE_BLUR)
 
 
@@ -365,14 +371,14 @@ class CapSearch:
             self._tensor = edge_tensor(self.raw)
         return self._tensor
 
-    def _outline_for_turn(self, angle: float, win=None) -> np.ndarray:
+    def _outline_for_turn(self, angle: float, win=None, both: bool = False) -> np.ndarray:
         """The region's outline (or that of its window ``win``, a pair of
         slices) for a cap turned so that turning the picture by ``angle``
         levels it as taught."""
         t = self.tensor if win is None else tuple(m[win] for m in self.tensor)
         # Turning the picture by +angle (cv2's sense, counter-clockwise as
         # seen) levels a cap running at the taught direction plus angle
-        return outline_along(t, self.noise, self.cfg.expected_angle_deg + angle)
+        return outline_along(t, self.noise, self.cfg.expected_angle_deg + angle, both)
 
     def find(self, ref: CapReference) -> CapMatch:
         cfg = self.cfg
@@ -462,6 +468,8 @@ class CapSearch:
         best_s = max((fine(a, sc2) for sc2 in np.arange(sc - 0.05, sc + 0.05 + 1e-9, 0.025) if sc2 > 0),
                      key=lambda r: r[0])
         a, sc, _, t2, rot, inv = best_s[1]
+        if kind != "grey":
+            rot, inv = _rotate(self._outline_for_turn(a, win_slices, both=True), a, wc)
         score, l2 = _best(rot, t2)
         h2, w2 = t2.shape[:2]
 

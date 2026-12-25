@@ -101,7 +101,14 @@ def sample_strip(image: np.ndarray, origin, u, n, length: float, t_min: float, t
         S, T = np.meshgrid(s[:cap] - np.float32(joint.s), t)
         mx[:, :cap] = joint.point[0] + S * joint.u[0] + T * joint.n[0]
         my[:, :cap] = joint.point[1] + S * joint.u[1] + T * joint.n[1]
-    src = image.astype(np.float32) if image.dtype != np.float32 else image
+    # Only the part of the picture the strip lies on is converted, unless it
+    # reaches past the picture's edges, where the picture is mirrored
+    x0, y0 = int(np.floor(mx.min())) - 1, int(np.floor(my.min())) - 1
+    x1, y1 = int(np.ceil(mx.max())) + 2, int(np.ceil(my.max())) + 2
+    if x0 >= 0 and y0 >= 0 and x1 <= image.shape[1] and y1 <= image.shape[0]:
+        image = image[y0:y1, x0:x1]
+        mx, my = mx - np.float32(x0), my - np.float32(y0)
+    src = np.ascontiguousarray(image, dtype=np.float32)
     return cv2.remap(src, mx, my, interp, borderMode=cv2.BORDER_REFLECT)
 
 
@@ -129,6 +136,19 @@ def edge_pair_map(gy: np.ndarray, radii) -> tuple[np.ndarray, np.ndarray]:
         best[better] = prod[better]
         best_r[better] = r
     return np.sqrt(best), best_r
+
+
+def _pair_products(gy: np.ndarray, centre: int, reach: int, radii) -> np.ndarray:
+    """The strongest opposite-signed edge pair, over ``radii``, about each of
+    the rows ``centre - reach`` to ``centre + reach``: the product of the two."""
+    lo, hi = centre - reach, centre + reach + 1
+    best = np.zeros((hi - lo, gy.shape[1]), np.float32)
+    prod = np.empty_like(best)
+    minus = -gy
+    for r in radii:
+        np.multiply(minus[lo - r:hi - r], gy[lo + r:hi + r], out=prod)
+        np.maximum(best, prod, out=best)
+    return best
 
 
 def edge_threshold(gy: np.ndarray, sensitivity: float) -> float:
@@ -309,11 +329,7 @@ class ComponentDetector:
         gy = vertical_gradient(strip, 1.0)
         thr = edge_threshold(gy, cfg.sensitivity)
         offs = np.arange(-d, d + 1)
-        best = np.zeros((len(offs), gy.shape[1]), np.float32)
-        for r in radii:
-            prod = -gy[half + offs - r] * gy[half + offs + r]
-            np.maximum(best, prod, out=best)
-        best = np.sqrt(best)
+        best = np.sqrt(_pair_products(gy, half, d, radii))
         return (offs[np.argmax(best, axis=0)]).astype(float), best.max(axis=0), thr
 
     def _refine(self, gray: np.ndarray, axis: Axis, anchor=None) -> tuple[Axis, float]:
@@ -368,9 +384,7 @@ class ComponentDetector:
         gy = vertical_gradient(strip, 1.0)
         thr = edge_threshold(gy, cfg.sensitivity)
         offs = np.arange(-D, D + 1)
-        best = np.zeros((len(offs), gy.shape[1]), np.float32)
-        for r in radii:
-            np.maximum(best, -gy[half + offs - r] * gy[half + offs + r], out=best)
+        best = _pair_products(gy, half, D, radii)
         sat = np.clip(np.sqrt(best) / (2.0 * thr), 0, 1)
         sat[sat < 0.5] = 0.0  # below the detection threshold
         n_off, width = sat.shape
@@ -388,12 +402,15 @@ class ComponentDetector:
         move, drift = 0.15, 0.004 * np.abs(offs)
         acc = sat[:, 0] - drift
         back = np.zeros((n_off, width), np.int8)
-        neg = np.full(1, -np.inf)
+        up, down = np.full(n_off, -np.inf), np.full(n_off, -np.inf)
+        gain = sat.T
         for x in range(1, width):
-            up = np.concatenate([neg, acc[:-1]]) - move  # came from offset - 1
-            down = np.concatenate([acc[1:], neg]) - move  # came from offset + 1
-            choice = np.argmax(np.stack([acc, up, down]), axis=0)
-            acc = np.choose(choice, [acc, up, down]) + sat[:, x] - drift
+            np.subtract(acc[:-1], move, out=up[1:])  # came from offset - 1
+            np.subtract(acc[1:], move, out=down[:-1])  # came from offset + 1
+            top = np.maximum(acc, up)
+            choice = (up > acc).astype(np.int8)
+            choice[down > top] = 2
+            acc = np.maximum(top, down) + gain[x] - drift
             back[:, x] = choice
         k = int(np.argmax(acc))
         path = np.empty(width, int)

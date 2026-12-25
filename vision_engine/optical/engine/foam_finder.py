@@ -61,6 +61,9 @@ OTHER_OFF = 1.8
 # Light from this much dimmer to this much brighter than when taught
 GAINS = np.geomspace(0.4, 2.5, 9)
 GAIN_COST = 0.15    # score per column, for each doubling
+# A light is right if the cable and the foam fit at least this well in it, per
+# column; the real part scores 1.5 to 5
+LEAST_FIT = 1.0
 # Slopes of the foam against the cable's straight line
 SLOPES = np.linspace(-0.09, 0.09, 13)
 # Columns read at a time: to tell the light, and to find the line
@@ -184,13 +187,15 @@ def _read(maps: _Maps, model: dict, lo: int, hi: int, row0: float, gain: float, 
     off = np.maximum(np.abs(np.arange(n_rows) - row0) - START_OFF, 0.0)
     best[0] = here[0, :, 0] - START_COST * off
     came = np.zeros((n, 3, n_rows), np.int8)    # 0..2: from a row above, the same, below; +3: from the part before
+    above, below = np.full((3, n_rows), -np.inf), np.full((3, n_rows), -np.inf)
     for x in range(1, n):
-        options = np.full((3, 3, n_rows), -np.inf)
-        options[0, :, 1:] = best[:, :-1] - MOVE_COST
-        options[1] = best
-        options[2, :, :-1] = best[:, 1:] - MOVE_COST
-        move = np.argmax(options, axis=0)
-        stay = np.take_along_axis(options, move[None], axis=0)[0]
+        above[:, 1:] = best[:, :-1] - MOVE_COST
+        below[:, :-1] = best[:, 1:] - MOVE_COST
+        # The first of the best, in the order above, same, below
+        stay = np.maximum(above, best)
+        move = (best > above).astype(np.int8)
+        move[below > stay] = 2
+        np.maximum(stay, below, out=stay)
         # From the cable to the foam, or from that to the cable past it
         turned = stay[1:] < stay[:-1]
         came[x] = move
@@ -243,11 +248,28 @@ def _search(maps: _Maps, model: dict, lo: int, hi: int, row0: float, gains=None)
     """The best reading, in whichever light of ``gains`` it is the best."""
     gain = 1.0
     if gains is not None:
-        reads = [(_read(maps, model, lo, hi, row0, g, COARSE_STEP), g) for g in gains]
-        reads = [(r.score - GAIN_COST * abs(np.log2(g)) * (hi - lo), g) for r, g in reads if r is not None]
-        if not reads:
+        tried: dict[int, float] = {}
+
+        def fit(i: int) -> float:
+            if not 0 <= i < len(gains):
+                return -np.inf
+            if i not in tried:
+                r = _read(maps, model, lo, hi, row0, gains[i], COARSE_STEP)
+                tried[i] = -np.inf if r is None else \
+                    r.score - GAIN_COST * abs(np.log2(gains[i])) * (hi - lo)
+            return tried[i]
+
+        # From the light it was taught in, brighter or dimmer while that fits
+        # better: the light is nearly always about the same
+        i = int(np.argmin(np.abs(np.log(gains))))
+        while max(fit(i - 1), fit(i + 1)) > fit(i):
+            i += 1 if fit(i + 1) > fit(i - 1) else -1
+        if fit(i) < LEAST_FIT * (hi - lo):
+            # Nothing like the part in any light near that: try them all
+            i = max(range(len(gains)), key=fit)
+        if not np.isfinite(fit(i)):
             return None
-        gain = max(reads)[1]
+        gain = gains[i]
     read = _read(maps, model, lo, hi, row0, gain, STEP)
     return None if read is None else _place(maps, model, read, hi)
 
