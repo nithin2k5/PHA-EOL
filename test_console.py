@@ -5295,8 +5295,10 @@ class EOLTesterGUI:
                 json.dumps({d: measured[d] for d in devices if d in measured}),
                 self.cam1Image, self.cam2Image,
             ))
+            result_id = cursor.lastrowid
             connection.commit()
             saved = True
+            self.save_test_pictures(result_id)
 
             print(f"Test data saved: {status} - Lot: {lot_no}, Traceability: {trace_code}")
             self.trace(f"SAVED {status} - lot {lot_no}, {trace_code}")
@@ -5319,6 +5321,32 @@ class EOLTesterGUI:
             print(f"Error saving testing data: {e}")
             messagebox.showerror("Database Error", f"Failed to save test data: {e}")
         return saved
+
+    def save_test_pictures(self, result_id):
+        """Store the cameras' pictures of the test just saved in the database.
+
+        After its record is committed, and on a thread of its own: a test is
+        never lost, nor the next one held up, for want of its pictures.
+        """
+        pictures = [(name, path) for name, path in (("CAM1", self.cam1Image),
+                                                    ("CAM2", self.cam2Image)) if path]
+        if captures is None or not pictures:
+            return
+
+        def work():
+            for name, path in pictures:
+                try:
+                    jpeg = captures.read_bytes(path)
+                    if jpeg is None:
+                        raise OSError(f"{path} could not be read")
+                    db.save_test_image(result_id, name, captures.compressed(jpeg))
+                except Exception as e:
+                    print(f"[CAPTURE] {name} picture not stored in the database: {e}")
+                    self.trace(f"{name} PICTURE NOT STORED in the database: {e}")
+
+        # Not a daemon: closing the console waits for the last test's pictures
+        self.picture_worker = threading.Thread(target=work)
+        self.picture_worker.start()
 
     def update_part_running_serial(self, cursor):
         """Update or insert part running serial record"""

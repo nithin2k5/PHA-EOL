@@ -303,7 +303,7 @@ class DataConsole:
             panel["verdict"].configure(
                 text=verdict or "",
                 bg=VERDICT_COLOURS.get(str(verdict).upper(), ui.NAVY) if verdict else ui.SURFACE)
-            panel["image"] = captures.load(picture) if captures and picture else None
+            panel["image"] = self.load_picture(cameras["ID"], key, picture) if cameras else None
             if panel["image"] is None:
                 panel["photo"] = None
                 if not cameras:
@@ -315,6 +315,20 @@ class DataConsole:
                 panel["picture"].configure(image="", text=note)
             panel["picture"].configure(cursor="hand2" if panel["image"] is not None else "")
             self.fit_picture(panel)
+
+    @staticmethod
+    def load_picture(result_id, camera, path):
+        """A test's picture: its file, or once that is deleted, or on another
+        PC, the copy in the database. None if there is neither."""
+        if not captures or not path:
+            return None
+        img = captures.load(path)
+        if img is None:
+            try:
+                img = captures.decode(db.load_test_image(result_id, camera))
+            except mysql.connector.Error as err:
+                print(f"Picture could not be read from the database: {err}")
+        return img
 
     @staticmethod
     def fit_picture(panel):
@@ -525,7 +539,8 @@ class DataConsole:
                 tags.append('ng')
             row_id = self.result_table.insert('', 'end', values=[self.display(v) for v in raw],
                                               tags=tuple(tags))
-            self.row_cameras[row_id] = {"CAM1": (record[CAM_AT["CAM1"]], pictures[0]),
+            self.row_cameras[row_id] = {"ID": record[0],
+                                        "CAM1": (record[CAM_AT["CAM1"]], pictures[0]),
                                         "CAM2": (record[CAM_AT["CAM2"]], pictures[1])}
 
         # Open on the newest test's pictures

@@ -7,7 +7,8 @@ at again later on the Work Data page.
 Each picture is stored as a JPEG under vision_captures/<date>/, with the
 verdict written across its top and any found stripes outlined. The test
 record holds its path relative to the application folder, so the folder can
-move with the application.
+move with the application. The console stores the same picture in the database
+(TBL_TEST_IMAGES), compressed further, where it stays after the file is deleted.
 """
 import os
 import shutil
@@ -118,6 +119,39 @@ def load(relative: Optional[str]) -> Optional[np.ndarray]:
         return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
     except OSError:
         return None
+
+
+def read_bytes(relative: Optional[str]) -> Optional[bytes]:
+    """A stored picture's JPEG as it is on disk, or None if it is gone."""
+    path = full_path(relative)
+    if path is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+# At this quality a WebP looks like the JPEG and takes about 40 % less
+WEBP_QUALITY = 80
+
+
+def compressed(jpeg: bytes) -> bytes:
+    """A stored picture's JPEG as a WebP, for the database; the JPEG itself
+    if that is no smaller or can't be made. Takes about 0.1 s."""
+    try:
+        ok, data = cv2.imencode(".webp", decode(jpeg), [cv2.IMWRITE_WEBP_QUALITY, WEBP_QUALITY])
+    except cv2.error:
+        return jpeg
+    return data.tobytes() if ok and len(data) < len(jpeg) else jpeg
+
+
+def decode(data: Optional[bytes]) -> Optional[np.ndarray]:
+    """The picture in a JPEG's or a WebP's bytes, or None if there isn't one."""
+    if not data:
+        return None
+    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
 
 
 def remove_old(keep_days: int = KEEP_DAYS) -> int:

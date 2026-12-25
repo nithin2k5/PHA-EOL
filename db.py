@@ -283,6 +283,19 @@ SCHEMA = [
             KEY idx_operator_log_datetime (OL_DATETIME)
         )
     """),
+
+    # Each camera's picture of a test, compressed (WebP, or JPEG). In a table of their own, so
+    # reading test records never drags the pictures along.
+    ("TBL_TEST_IMAGES", """
+        CREATE TABLE IF NOT EXISTS TBL_TEST_IMAGES (
+            TI_RESULT_ID INT NOT NULL,
+            TI_CAMERA VARCHAR(10) NOT NULL,
+            TI_IMAGE MEDIUMBLOB NOT NULL,
+            TI_CREATED_DATE TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (TI_RESULT_ID, TI_CAMERA),
+            KEY idx_test_images_created (TI_CREATED_DATE)
+        )
+    """),
 ]
 
 
@@ -348,6 +361,34 @@ def init_database(raise_on_error=False):
         if raise_on_error:
             raise
         return False
+
+
+def save_test_image(result_id, camera, picture):
+    """Store the picture `camera` ("CAM1" or "CAM2") took of the test whose
+    TBL_TEST_RESULTS row is `result_id`: a compressed picture's bytes."""
+    conn = connect()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("REPLACE INTO TBL_TEST_IMAGES (TI_RESULT_ID, TI_CAMERA, TI_IMAGE) "
+                       "VALUES (%s, %s, %s)", (result_id, camera, picture))
+        conn.commit()
+        cursor.close()
+    finally:
+        conn.close()
+
+
+def load_test_image(result_id, camera):
+    """The bytes stored by save_test_image, or None if there is none."""
+    conn = connect()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT TI_IMAGE FROM TBL_TEST_IMAGES "
+                       "WHERE TI_RESULT_ID = %s AND TI_CAMERA = %s", (result_id, camera))
+        row = cursor.fetchone()
+        cursor.close()
+        return bytes(row[0]) if row else None
+    finally:
+        conn.close()
 
 
 def table_names():
