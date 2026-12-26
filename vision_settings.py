@@ -2047,10 +2047,11 @@ def render(parent):
                      "apart you know, and type that distance.",
                      "Each part has an inspection area around the whole cable, and a box "
                      "drawn tightly around its cap from the tip. The cap is found by its "
-                     "shape, so the same cap in another colour is found too.",
+                     "shape, and must be the colour of the cap it was taught with.",
                      "A runs from the cap's tip to where the foam starts; B is the foam's "
                      "length.",
-                     "OK when A and B are both within their limits. NG: either is out. "
+                     "OK when A and B are both within their limits and the cap is the taught "
+                     "colour. NG: any of them is not. "
                      "ERROR: the cap or the foam couldn't be found or measured reliably.",
                      "Calibrate again after moving or refocusing the camera, or changing its "
                      "resolution; re-teach a part whose cap design changes."):
@@ -5829,6 +5830,7 @@ def _open_optical_test(parent, check, part_number):
     m_a_lim = _kv_row(mb, "A limits", "—", mono=True)
     m_b = _kv_row(mb, "B  foam", "—", mono=True)
     m_b_lim = _kv_row(mb, "B limits", "—", mono=True)
+    m_colour = _kv_row(mb, "Cap colour", "—")
     m_time = _kv_row(mb, "Time", "—", mono=True)
     hint = tk.Label(rail, text="", bg=BG, fg=TXT_DIM, font=(FONT, 10),
                     wraplength=240, justify="left", anchor="w")
@@ -5901,11 +5903,18 @@ def _open_optical_test(parent, check, part_number):
         _paint_verdict(_VERDICT_FILL.get(result.judgement, ui.SUBTLE))
         verdict_lbl.config(text="PASS" if result.judgement == "OK" else result.judgement,
                            fg=color)
-        verdict_note.config(text=result.error or "A and B within their limits", fg=color)
+        verdict_note.config(text=result.error or "A and B within their limits, cap colour as taught",
+                            fg=color)
         m_source.config(text=check.name if source["kind"] == "camera" else source["label"])
         for lbl, value, ok in ((m_a, result.a_mm, result.a_ok), (m_b, result.b_mm, result.b_ok)):
             lbl.config(text="—" if value is None else "%.2f mm" % value,
                        fg=TXT if ok is None else OK_GREEN if ok else NG_RED)
+        m_colour.config(text="—" if result.colour_ok is None else
+                        result.colour_taught.capitalize() if result.colour_ok else
+                        "%s, not %s" % (result.colour.capitalize(), result.colour_taught)
+                        if result.colour != result.colour_taught else "Another shade",
+                        fg=TXT if result.colour_ok is None else
+                        OK_GREEN if result.colour_ok else NG_RED)
         for lbl, lim in ((m_a_lim, result.a_limits), (m_b_lim, result.b_limits)):
             lbl.config(text="—" if lim is None else "%.2f – %.2f" % lim, fg=TXT)
         m_time.config(text="%d ms" % result.processing_time_ms, fg=TXT)

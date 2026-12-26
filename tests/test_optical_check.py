@@ -124,11 +124,35 @@ class OpticalCheckTest(unittest.TestCase):
             for turn in (0, 6, -9):
                 self.assert_good(self.inspect(turn=turn), (side, turn))
 
-    def test_turned_cap_in_other_light_and_colour(self):
+    def test_turned_cap_in_other_light(self):
         self.teach()
-        for kw in (dict(gain=0.6), dict(gain=1.35), dict(cap=(60, 160, 80)), dict(cap=(70, 200, 230))):
+        for kw in (dict(gain=0.6), dict(gain=1.35)):
             for turn in (0, 6, -6):
                 self.assert_good(self.inspect(turn=turn, **kw), (kw, turn))
+
+    def test_cap_of_another_colour_is_measured_and_ng(self):
+        colours = {"purple": (150, 60, 110), "green": (60, 160, 80), "yellow": (70, 200, 230),
+                   "black": (30, 30, 30)}
+        for side, taught in (("left", "purple"), ("top", "yellow"), ("right", "green")):
+            self.teach(side, cap=colours[taught])
+            for name, cap in colours.items():
+                for turn in (0, 6):
+                    result = self.inspect(cap=cap, turn=turn)
+                    what = (side, taught, name, turn, result.error)
+                    self.assertAlmostEqual(result.a_mm, A_MM, delta=0.7, msg=what)
+                    self.assertTrue(result.a_ok and result.b_ok, what)
+                    self.assertEqual((result.colour_ok, result.judgement),
+                                     (True, "OK") if name == taught else (False, "NG"), what)
+                    if name != taught:
+                        self.assertEqual(result.error,
+                                         "Cap colour is %s, taught %s" % (name, taught))
+                        self.assertEqual(result.inspection.overall.value, "FAIL")
+                        self.assertIsNotNone(result.draw_full())
+        # Taught black, the outline of a bright cap may not be found at all
+        self.teach(cap=colours["black"])
+        for name, cap in colours.items():
+            for turn in (0, 6):
+                self.assertEqual(self.inspect(cap=cap, turn=turn).ok, name == "black", (name, turn))
 
     def test_cap_further_out_is_measured_longer(self):
         self.teach()

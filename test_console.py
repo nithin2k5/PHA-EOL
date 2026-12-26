@@ -1993,7 +1993,13 @@ class EOLTesterGUI:
         """One check's line under its camera: what it measured or saw, else why not."""
         if name == "OPTICAL" and getattr(result, "a_mm", None) is not None \
                 and result.b_mm is not None:
-            return name, verdict, f"A {result.a_mm:.2f}  B {result.b_mm:.2f}"
+            a, b = f"A {result.a_mm:.2f}", f"B {result.b_mm:.2f}"
+            if getattr(result, "colour_ok", None) is False:
+                # The line is short: the colour, and only a length that is out
+                return name, verdict, "  ".join(
+                    [f"{result.colour.upper()} CAP"]
+                    + [t for t, ok in ((a, result.a_ok), (b, result.b_ok)) if not ok])
+            return name, verdict, f"{a}  {b}"
         if name == "OBJECT" and result is not None and verdict != "ERROR":
             return name, verdict, f"{result.match_score:.0%}"
         return name, verdict, getattr(result, "seen", "") or error or ""

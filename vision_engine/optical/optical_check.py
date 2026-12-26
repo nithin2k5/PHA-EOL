@@ -26,7 +26,8 @@ Methodology:
     cap starting exactly at its tip, says which end the cap is at, and types
     A's and B's limits from the drawing. The cap's picture is kept with the
     part: on the line the cap is found by its shape, so the same cap design
-    in another colour is found too. It may be turned at its sleeve: A is then
+    in another colour is found and measured too, and is then NG for its
+    colour, which is compared with that picture's (see cap_colour). It may be turned at its sleeve: A is then
     measured along the cap and on along the cable. A box drawn round the foam is kept too,
     as distances from the cap's tip, with how the foam's surface and the
     cable's looked.
@@ -35,7 +36,7 @@ Methodology:
     of it that looks like the taught foam, with cable on both sides, wherever
     it lies: not by its width, which a dark slot behind the cable can make look
     as thick as the foam well past its ends. OK when A and B are both within
-    their limits, NG when either is out, ERROR when the cap or the foam can't
+    their limits and the cap is the taught colour, NG when any is not, ERROR when the cap or the foam can't
     be found or measured reliably, or nothing along the cable looks like
     the taught foam.
 """
@@ -52,6 +53,7 @@ import cv2
 import numpy as np
 
 from .. import camera, captures
+from . import cap_colour
 from ..config import ROOT_DIR, load_camera_config
 from .engine import (AppSettings, CalibrationData, CalibrationError, InspectionResult,
                      MeasurementEngine, Status, annotate, cut_reference, library_entry,
@@ -103,6 +105,9 @@ class OpticalResult:
     b_ok: Optional[bool] = None
     a_limits: Optional[Tuple[float, float]] = None
     b_limits: Optional[Tuple[float, float]] = None
+    colour_ok: Optional[bool] = None        # None when it wasn't compared
+    colour: str = ""                # the cap's colour, by name, e.g. "green"
+    colour_taught: str = ""
     seen: str = ""                  # e.g. "cap 12.04 mm, foam 30.05 mm"
     processing_time_ms: int = 0
     error: Optional[str] = None
@@ -128,8 +133,9 @@ class OpticalResult:
         pts = {k: np.asarray(v, float) for k, v in ins.points.items()}
         corners = ins.details.get("cap_match_corners")
         if corners is not None:
-            cv2.polylines(out, [np.round(np.asarray(corners)).astype(np.int32)], True, _CYAN,
-                          max(1, thick // 2), cv2.LINE_AA)
+            cv2.polylines(out, [np.round(np.asarray(corners)).astype(np.int32)], True,
+                          _RED if self.colour_ok is False else _CYAN,
+                          thick if self.colour_ok is False else max(1, thick // 2), cv2.LINE_AA)
         if ins.accepted:
             off = -n * (half + 6 * unit)
             for a, b, name, mm, ok in (("P1", "P2", "A", self.a_mm, self.a_ok),
@@ -155,7 +161,17 @@ class OpticalResult:
         the verdict, as the OpticalMeasurement application shows them."""
         if self.inspection is None or self.inspection.image is None:
             return None if self.frame is None else self.frame.copy()
-        return annotate(self.inspection)
+        out = annotate(self.inspection)
+        corners = self.inspection.details.get("cap_match_corners")
+        if self.colour_ok is False and corners is not None:
+            corners = np.asarray(corners, float)
+            unit = max(1.0, min(out.shape[:2]) / 600.0)
+            cv2.polylines(out, [np.round(corners).astype(np.int32)], True, _RED,
+                          max(2, int(round(unit * 1.5))), cv2.LINE_AA)
+            _label(out, "%s cap" % self.colour,
+                   (corners[:, 0].mean(), corners[:, 1].max() + 20 * unit), 0.45 * unit, _RED,
+                   max(1, int(round(unit))))
+        return out
 
 
 def _pt(p) -> Tuple[int, int]:
@@ -196,6 +212,13 @@ def seen_text(a_mm, b_mm) -> str:
     if a_mm is None or b_mm is None:
         return ""
     return "cap %.2f mm, foam %.2f mm" % (a_mm, b_mm)
+
+
+def colour_text(colour) -> str:
+    """Why a cap of another colour (a cap_colour.CapColour) is NG."""
+    if colour.seen == colour.taught:
+        return "Cap is another shade of %s than taught" % colour.taught
+    return "Cap colour is %s, taught %s" % (colour.seen, colour.taught)
 
 
 def describe(model: dict) -> Tuple[str, str]:
@@ -436,7 +459,7 @@ class OpticalCheck:
         except Exception as e:      # the engine never should: a fault is an ERROR, not a crash
             return _error("Measurement failed: %s" % e, frame)
 
-        a_ok = b_ok = None
+        a_ok = b_ok = colour = None
         if res.overall is Status.INVALID:
             judgement = "ERROR"
             error = _reworded(res.message or "Could not measure the cable")
@@ -444,21 +467,33 @@ class OpticalCheck:
             if judged:
                 a_ok = res.cap_status is Status.PASS
                 b_ok = res.foam_status is Status.PASS
+                colour = cap_colour.compare(res.image, res.details.get("cap_match_corners"), cap,
+                                            upright=side in ("top", "bottom"))
+                if colour is None:
+                    return _error("The cap's colour could not be read. Check the light, or "
+                                  "re-teach the part.", frame, res)
+                if not colour.ok:
+                    # The picture's own verdict too
+                    res.overall = Status.FAIL
             judgement = "OK" if res.overall is Status.PASS else "NG"
             error = None
             if judgement == "NG":
-                error = "; ".join(
+                wrong = [colour_text(colour)] if not colour.ok else []
+                error = "; ".join(wrong + [
                     "%s %.2f mm, limits %.2f-%.2f" % (name, v, lo, hi)
                     for name, v, ok, lo, hi in (
                         ("A", res.cap_mm, a_ok, limits["a_min"], limits["a_max"]),
                         ("B", res.foam_mm, b_ok, limits["b_min"], limits["b_max"]))
-                    if not ok)
+                    if not ok])
         return OpticalResult(
             ok=judgement == "OK", judgement=judgement, part_number=part_number,
             a_mm=res.cap_mm, b_mm=res.foam_mm, a_ok=a_ok, b_ok=b_ok,
             a_limits=(limits["a_min"], limits["a_max"]) if judged else None,
             b_limits=(limits["b_min"], limits["b_max"]) if judged else None,
-            seen=seen_text(res.cap_mm, res.foam_mm),
+            colour_ok=colour.ok if colour else None, colour=colour.seen if colour else "",
+            colour_taught=colour.taught if colour else "",
+            seen=seen_text(res.cap_mm, res.foam_mm)
+            + (", %s cap" % colour.seen if colour and not colour.ok else ""),
             processing_time_ms=int((time.time() - start) * 1000), error=error,
             frame=frame, inspection=res)
 

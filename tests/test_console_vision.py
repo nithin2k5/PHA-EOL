@@ -126,11 +126,13 @@ class ConsoleVisionTest(unittest.TestCase):
 
     def test_bad_cable_is_saved_ng_and_never_reaches_the_plc(self):
         self.teach()
-        for kw, verdict in ((dict(foam_end=740), "NG"), (dict(foam=False), "ERROR")):
+        for kw, verdict in ((dict(foam_end=740), "NG"), (dict(foam=False), "ERROR"),
+                            (dict(cap=(60, 160, 80)), "NG")):
             self.gui.save_testing_data.reset_mock()
             self.start(**kw)
             self.assertEqual(self.gui.cam1Result, verdict)
             self.assertTrue(self.lines()[0].startswith("OPTICAL " + verdict), self.lines())
+            self.assertEqual("cap" in kw, self.lines()[0].endswith("GREEN CAP"), self.lines())
             self.gui.save_testing_data.assert_called_once_with("NG")
             self.gui.start_plc_test.assert_not_called()
             self.assertTrue(self.gui.camera_ng_popup.winfo_exists())
