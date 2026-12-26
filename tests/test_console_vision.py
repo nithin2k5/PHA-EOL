@@ -171,6 +171,28 @@ class ConsoleVisionTest(unittest.TestCase):
                 self.until(lambda: self.gui.save_testing_data.called)
         self.gui.save_testing_data.assert_called_once_with("OK")
 
+    def test_push_button_is_held_until_the_cable_is_saved(self):
+        self.teach()
+        self.gui.machineOnPLCCoilAddress, order = "M1000", []
+        self.gui.save_testing_data.side_effect = lambda status: order.append(status)
+        self.gui.MACHINE_ON_OFF_TIME = 0
+        with mock.patch.object(self.gui, "write_named_coil",
+                               side_effect=lambda name, address, on: order.append(on) or True):
+            self.stream.frame = drawn.scene(seed=3)
+            self.result()       # started by the push button: not checked yet
+            self.assertEqual(order, [False, "OK", False, True])
+            order.clear()
+            self.start()        # checked before the PLC's result: nothing to hold
+            self.result()
+            self.assertEqual(order, ["OK", False, True])
+
+    def test_error_showing_the_verdict_still_saves_ng(self):
+        self.teach()
+        with mock.patch.object(self.gui.cam1_view, "hold", side_effect=RuntimeError):
+            self.start()
+        self.result()
+        self.gui.save_testing_data.assert_called_once_with("NG")
+
     def test_waits_until_the_cable_is_still(self):
         self.teach()
         good, moved = drawn.scene(seed=3), drawn.scene(foam_end=740)

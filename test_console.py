@@ -2294,52 +2294,60 @@ class EOLTesterGUI:
                 if self.after_camera_checks_do:
                     self.start_camera_checks()
                 return
-            found = {number: out.get(number, {}) for number in (1, 2)}
-            self.cam1Image = found[1].get("image")
-            self.cam2Image = found[2].get("image")
-            # Hold what was judged on screen until the next part
-            for number in (1, 2):
-                self.camera_view(number).hold(found[number].get("frame"))
-            problems = []
-            verdicts = {}
+            try:
+                found = {number: out.get(number, {}) for number in (1, 2)}
+                self.cam1Image = found[1].get("image")
+                self.cam2Image = found[2].get("image")
+                # Hold what was judged on screen until the next part
+                for number in (1, 2):
+                    self.camera_view(number).hold(found[number].get("frame"))
+                problems = []
+                verdicts = {}
 
-            for number in (1, 2):
-                if not checks[number]:
-                    continue
-                verdicts[number] = found[number].get("verdict", "ERROR")
-                self.set_camera_status(number, verdicts[number])
-                self.camera_view(number).set_readings(
-                    found[number].get("readings")
-                    or [("", "ERROR", "; ".join(found[number].get("problems", [])))])
-                if verdicts[number] != "PASS":
-                    problems.append(f"Camera {number} {verdicts[number]}: "
-                                    + "; ".join(found[number].get("problems", [])))
-            if checks[1]:
-                self.cam1Result = verdicts[1]
-            self.cam2Result = verdicts.get(2, "OFF")
-            if not checks[2]:
-                self.set_camera_status(2, "OFF")
-            self.no_cable = any(found[n].get("no_cable") for n in (1, 2))
+                for number in (1, 2):
+                    if not checks[number]:
+                        continue
+                    verdicts[number] = found[number].get("verdict", "ERROR")
+                    self.set_camera_status(number, verdicts[number])
+                    self.camera_view(number).set_readings(
+                        found[number].get("readings")
+                        or [("", "ERROR", "; ".join(found[number].get("problems", [])))])
+                    if verdicts[number] != "PASS":
+                        problems.append(f"Camera {number} {verdicts[number]}: "
+                                        + "; ".join(found[number].get("problems", [])))
+                if checks[1]:
+                    self.cam1Result = verdicts[1]
+                self.cam2Result = verdicts.get(2, "OFF")
+                if not checks[2]:
+                    self.set_camera_status(2, "OFF")
+                self.no_cable = any(found[n].get("no_cable") for n in (1, 2))
 
-            # Say so at once; the part is failed when the test is saved
-            if problems:
-                self.safe_update_message("  |  ".join(problems), "red")
-            if self.no_cable:
-                self.trace(f"NO CABLE - part {part_number}")
-                self.log_operator_action("TEST_NO_CABLE", "No cable found by the cameras")
-                self.show_camera_ng_popup(
-                    [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
-                     if found[n].get("no_cable")], "ERROR", "NO CABLE")
-            else:
-                ng = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
-                      if verdicts.get(n) == "NG"]
-                error = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
-                         if verdicts.get(n) == "ERROR"]
-                if ng:
-                    self.show_camera_ng_popup(ng)
-                elif error:
-                    # It fails the cable as well, so it is shown as plainly
-                    self.show_camera_ng_popup(error, "ERROR")
+                # Say so at once; the part is failed when the test is saved
+                if problems:
+                    self.safe_update_message("  |  ".join(problems), "red")
+                if self.no_cable:
+                    self.trace(f"NO CABLE - part {part_number}")
+                    self.log_operator_action("TEST_NO_CABLE", "No cable found by the cameras")
+                    self.show_camera_ng_popup(
+                        [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
+                         if found[n].get("no_cable")], "ERROR", "NO CABLE")
+                else:
+                    ng = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
+                          if verdicts.get(n) == "NG"]
+                    error = [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
+                             if verdicts.get(n) == "ERROR"]
+                    if ng:
+                        self.show_camera_ng_popup(ng)
+                    elif error:
+                        # It fails the cable as well, so it is shown as plainly
+                        self.show_camera_ng_popup(error, "ERROR")
+            except Exception as e:
+                # The cable still has to be saved, and never as a good one
+                print(f"Error showing the camera results: {e}")
+                traceback.print_exc()
+                if checks[1]:
+                    self.cam1Result = "ERROR"
+                self.cam2Result = "ERROR" if checks[2] else "OFF"
             self.camera_checks_done = True
             then, self.after_camera_checks_do = self.after_camera_checks_do, None
             if then:
@@ -2704,6 +2712,8 @@ class EOLTesterGUI:
             else:
                 # The cameras checked the cable when START was pressed, or
                 # check it now; it is saved once their verdicts are in
+                if not self.camera_checks_done:
+                    self.hold_machine()
                 self.after_camera_checks(self.finish_test_cycle)
                 return
 
@@ -2713,6 +2723,18 @@ class EOLTesterGUI:
             self.safe_update_message(f"Error processing test results: {e}", "red")
 
         self.root.after(1200, self.prepare_next_cycle)
+
+    def hold_machine(self):
+        """Switch Machine On off while the cameras still check a cable the
+        PLC is done with, so the machine's own push button does not start the
+        next one. prepare_next_cycle() switches it on again after the save.
+        """
+        self.trace("HOLD - Machine On off until the camera check is saved")
+        if not (self.machineOnPLCCoilAddress or "").startswith('M') or \
+                not self.write_named_coil('MACHINE ON', self.machineOnPLCCoilAddress, False):
+            self.trace("HOLD failed - the push button can still start a test")
+        self.safe_update_message("Checking the cable on the cameras - do not start "
+                                 "the next one.", "red")
 
     def finish_test_cycle(self):
         """Save the scored part, then get ready for the next one."""
@@ -2777,6 +2799,10 @@ class EOLTesterGUI:
         # would never release the button again.
         if not getattr(self, 'current_part_number', None):
             messagebox.showinfo("Next Model", "No part is loaded.")
+            return
+        # Its reset would lose the cable, and leave the machine held
+        if self.rcvdTestRslt:
+            self.safe_update_message("Saving the last test - wait.", "red")
             return
 
         if not messagebox.askyesno("Confirm Move",
