@@ -142,16 +142,18 @@ class MeasurementEngine:
             self._detect_with(prep, roi, res, None)
             return
         matches, last_err = [], None
-        # Near where the cap was taught first; it is there on nearly every part
-        near = self._near_cap(roi)
-        for area in ([near] if near else []) + [roi]:
+        # The fixture holds the cap in one place: it is looked for right there,
+        # where nothing beside it can be taken for it, then a little round it,
+        # and nowhere else
+        areas = [a for a in (self._near_cap(roi, close=True), self._near_cap(roi)) if a]
+        for area in areas or [roi]:
             search = CapSearch(prep.corrected, area, cfg)
             for ref in refs:
                 try:
                     matches.append(search.find(ref))
                 except DetectionError as e:
                     last_err = e
-            if any(m.score >= max(POOR_MATCH, m.least) for m in matches):
+            if any(m.score >= max(POOR_MATCH, m.least) and self._in_place(m) for m in matches):
                 break
         if not matches:
             raise last_err
@@ -185,15 +187,20 @@ class MeasurementEngine:
                 res.details, res.warnings, res.axis, res.points = details, warnings, None, None
         raise last_err
 
-    def _near_cap(self, roi):
-        """The part of ``roi`` round the cap's taught place, or None."""
+    def _near_cap(self, roi, close: bool = False):
+        """The part of ``roi`` round the cap's taught place, or None; with
+        ``close``, with only the room a turned cap needs across the cable."""
         box = self.cap_place
         if not box:
             return None
         x0, y0, w, h = box["x"], box["y"], box["width"], box["height"]
         size = max(w, h)
-        near = (max(roi[0], int(x0 - size)), max(roi[1], int(y0 - size)),
-                min(roi[2], int(x0 + w + size)), min(roi[3], int(y0 + h + size)))
+        dx = dy = size
+        if close:
+            across = max(0.5 * min(w, h), 0.2 * size)
+            dx, dy = (size, across) if w >= h else (across, size)
+        near = (max(roi[0], int(x0 - dx)), max(roi[1], int(y0 - dy)),
+                min(roi[2], int(x0 + w + dx)), min(roi[3], int(y0 + h + dy)))
         return near if near[2] - near[0] > w and near[3] - near[1] > h else None
 
     def _in_place(self, match) -> bool:

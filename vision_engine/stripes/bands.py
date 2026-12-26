@@ -1027,8 +1027,9 @@ def _read_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Optiona
                 # Not the taught jacket, so it may not be a cable at all
                 out.on_cable = out.on_cable and float(_chroma(out.jacket)) < 2 * JACKET_CHROMA
     out.odd_height = abs(tall - height) > 0.3 * height
+    resized = None
     if abs(tall - height) > max(HEIGHT_TOL * height, 2.0):
-        faults.append("the stripes are %.0f px tall, but %.0f px when taught - check the cable, "
+        resized = ("the stripes are %.0f px tall, but %.0f px when taught - check the cable, "
                       "and that the camera hasn't moved" % (tall, height))
     if _blur(group) > max(2.0 * taught["edge"], taught["edge"] + 2.0):
         faults.append("the picture is blurred - check the focus and that the cable is still")
@@ -1056,6 +1057,12 @@ def _read_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Optiona
             if abs(got - want) > PITCH_TOL * want + 1.5:
                 wrong.append("the stripes are unevenly spaced")
                 break
+    if resized:
+        # Paint of another hue is wrong whatever its size, and a cable of
+        # another part is often another thickness too
+        hues = [i for i in off_colour if paint_fault(group[i - 1].lab, taught, any_shade)
+                .startswith("hue")]
+        (wrong if hues and out.on_cable and not out.odd_height else faults).append(resized)
     out.reasons = faults + wrong
     out.status = UNSURE if faults else FAIL if wrong else PASS
     return out

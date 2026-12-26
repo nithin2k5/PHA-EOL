@@ -26,7 +26,7 @@ Methodology:
     cap starting exactly at its tip, says which end the cap is at, and types
     A's and B's limits from the drawing. The cap's picture is kept with the
     part: on the line the cap is found by its shape, so the same cap design
-    in another colour is found and measured too, and is then NG for its
+    in another colour is found and measured too, and is then ERROR for its
     colour, which is compared with that picture's (see cap_colour). It may be turned at its sleeve: A is then
     measured along the cap and on along the cable. A box drawn round the foam is kept too,
     as distances from the cap's tip, with how the foam's surface and the
@@ -36,7 +36,8 @@ Methodology:
     of it that looks like the taught foam, with cable on both sides, wherever
     it lies: not by its width, which a dark slot behind the cable can make look
     as thick as the foam well past its ends. OK when A and B are both within
-    their limits and the cap is the taught colour, NG when any is not, ERROR when the cap or the foam can't
+    their limits, NG when either is out, ERROR when the cap isn't the colour
+    it was taught with, when the cap or the foam can't
     be found or measured reliably, or nothing along the cable looks like
     the taught foam.
 """
@@ -215,7 +216,7 @@ def seen_text(a_mm, b_mm) -> str:
 
 
 def colour_text(colour) -> str:
-    """Why a cap of another colour (a cap_colour.CapColour) is NG."""
+    """Why a cap of another colour (a cap_colour.CapColour) is an ERROR."""
     if colour.seen == colour.taught:
         return "Cap is another shade of %s than taught" % colour.taught
     return "Cap colour is %s, taught %s" % (colour.seen, colour.taught)
@@ -474,10 +475,10 @@ class OpticalCheck:
                                   "re-teach the part.", frame, res)
                 if not colour.ok:
                     # The picture's own verdict too
-                    res.overall = Status.FAIL
-            judgement = "OK" if res.overall is Status.PASS else "NG"
+                    res.overall = Status.INVALID
+            judgement = {Status.PASS: "OK", Status.FAIL: "NG"}.get(res.overall, "ERROR")
             error = None
-            if judgement == "NG":
+            if judgement != "OK":
                 wrong = [colour_text(colour)] if not colour.ok else []
                 error = "; ".join(wrong + [
                     "%s %.2f mm, limits %.2f-%.2f" % (name, v, lo, hi)

@@ -2050,9 +2050,8 @@ def render(parent):
                      "shape, and must be the colour of the cap it was taught with.",
                      "A runs from the cap's tip to where the foam starts; B is the foam's "
                      "length.",
-                     "OK when A and B are both within their limits and the cap is the taught "
-                     "colour. NG: any of them is not. "
-                     "ERROR: the cap or the foam couldn't be found or measured reliably.",
+                     "OK when A and B are both within their limits. NG: either is out. "
+                     "ERROR: the cap is another colour than taught, or the cap or the foam couldn't be found or measured reliably.",
                      "Calibrate again after moving or refocusing the camera, or changing its "
                      "resolution; re-teach a part whose cap design changes."):
             tk.Label(how_card.body, text="•  " + line, bg=PANEL, fg=TXT_DIM,
@@ -5929,6 +5928,10 @@ def _open_optical_test(parent, check, part_number):
             hint.config(text="If this part is good, check that it lies where it was taught "
                              "and that the camera hasn't moved, then calibrate again or "
                              "re-teach it.", fg=WARN)
+        elif result.colour_ok is False:
+            hint.config(text="The cap isn't the colour it was taught with. If it is the "
+                             "right cap, check the light and the exposure, or re-teach "
+                             "the part.", fg=WARN)
         elif result.judgement == "ERROR":
             hint.config(text="The cable couldn't be measured — check it lies inside its "
                              "inspection area with the cap at the taught end, that the cap "

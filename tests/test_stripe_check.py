@@ -473,6 +473,13 @@ class StripeCheckTests(unittest.TestCase):
             bad = self.check.inspect("part", self.washed(other, seed=1))
             self.assertEqual(bad.judgement, "NG", (taught, bad.error))
 
+    def test_wrong_colour_on_a_thicker_cable_is_ng(self):
+        self.check.teach("part", cable(), [group()])
+        for thickness in (24, 30):
+            for colour in ("red", "green", "blue"):
+                bad = self.check.inspect("part", cable(colours=[colour] * 3, thickness=thickness, seed=1))
+                self.assertEqual(bad.judgement, "NG", (thickness, colour, bad.error))
+
     def test_every_stripe_painted_wrong(self):
         self.check.teach("part", self.dark_slot(), [self.slot_group()])
         for colour in ("green", "blue", "yellow"):

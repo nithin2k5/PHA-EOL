@@ -130,10 +130,11 @@ class OpticalCheckTest(unittest.TestCase):
             for turn in (0, 6, -6):
                 self.assert_good(self.inspect(turn=turn, **kw), (kw, turn))
 
-    def test_cap_of_another_colour_is_measured_and_ng(self):
+    def test_cap_of_another_colour_is_an_error(self):
         colours = {"purple": (150, 60, 110), "green": (60, 160, 80), "yellow": (70, 200, 230),
                    "black": (30, 30, 30)}
-        for side, taught in (("left", "purple"), ("top", "yellow"), ("right", "green")):
+        for side, taught in (("left", "purple"), ("top", "yellow"), ("right", "green"),
+                             ("left", "black"), ("right", "black")):
             self.teach(side, cap=colours[taught])
             for name, cap in colours.items():
                 for turn in (0, 6):
@@ -142,17 +143,12 @@ class OpticalCheckTest(unittest.TestCase):
                     self.assertAlmostEqual(result.a_mm, A_MM, delta=0.7, msg=what)
                     self.assertTrue(result.a_ok and result.b_ok, what)
                     self.assertEqual((result.colour_ok, result.judgement),
-                                     (True, "OK") if name == taught else (False, "NG"), what)
+                                     (True, "OK") if name == taught else (False, "ERROR"), what)
                     if name != taught:
                         self.assertEqual(result.error,
                                          "Cap colour is %s, taught %s" % (name, taught))
-                        self.assertEqual(result.inspection.overall.value, "FAIL")
+                        self.assertEqual(result.inspection.overall.value, "INVALID")
                         self.assertIsNotNone(result.draw_full())
-        # Taught black, the outline of a bright cap may not be found at all
-        self.teach(cap=colours["black"])
-        for name, cap in colours.items():
-            for turn in (0, 6):
-                self.assertEqual(self.inspect(cap=cap, turn=turn).ok, name == "black", (name, turn))
 
     def test_cap_further_out_is_measured_longer(self):
         self.teach()
