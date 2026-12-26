@@ -42,7 +42,8 @@ old files are kept in `before_redo` in the camera's folder in
 - **NG** means the part doesn't match: the count, a colour, the spacing or
   the cable's colour.
 - **ERROR** means there is no cable, or the picture can't be judged: blur,
-  light, something over the cable, or stripes of another thickness than taught.
+  light, something over the cable, or stripes of the right colour but another
+  thickness than taught.
 
 ## Testing on real pictures
 

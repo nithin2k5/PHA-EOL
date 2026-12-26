@@ -100,7 +100,8 @@ class Page:
 
 
 class HelpConsole(Page):
-    """What each console is for, and what has to be set before testing."""
+    """What each console is for, what has to be set before testing, and how to
+    teach and read the camera checks."""
 
     TITLE = 'Help'
     ICON = 'question'
@@ -135,18 +136,23 @@ class HelpConsole(Page):
                           "scanners. The cameras are set up in Vision."),
             ("Settings", "The models each part number is tested against. "
                          "Asks for a login."),
-            ("Vision", "Both cameras, each with a stripe check and an "
-                       "object check: CAM1 - STRIPES, CAM1 - OBJ, CAM2 - "
-                       "STRIPES and CAM2 - OBJ. Teach and test the parts "
-                       "each one checks. A camera fails a part if any check "
-                       "taught for it there fails. Asks for a login."),
+            ("Vision", "Both cameras, each with a stripe check, an object "
+                       "check and an optical measurement, on tabs such as "
+                       "CAM1 - STRIPES, CAM1 - OBJ and CAM1 - OPTICAL. Teach "
+                       "and test the parts each one checks. A camera fails a "
+                       "part if any check taught for it there fails. Asks "
+                       "for a login."),
             ("Test", "Runs a part through its test cycle. This is the console "
                      "the application opens into."),
             ("Work Data", "Search past results by part number, date and "
-                          "result, and export them to CSV."),
+                          "result, and export them to CSV. Select a test to "
+                          "see the cameras' pictures of it; click one to "
+                          "enlarge it."),
             ("Admin", "Machine ID, archive folders and employee accounts. "
                       "Asks for a login."),
         ))
+
+        self.build_vision(body)
 
         login = self.card(body, "Signing in", icon='shield')
         self.paragraph(login,
@@ -166,6 +172,94 @@ class HelpConsole(Page):
             "The Test console then opens by itself. Closing a page leaves you "
             "on the navigation, which stays on the left the whole time.",
         ))
+
+    def build_vision(self, body):
+        """The camera checks: what they look at, their results, teaching."""
+        checks = self.card(body, "The camera checks", icon='camera')
+        self.paragraph(checks,
+                       "When START is pressed, camera 1 and then camera 2 "
+                       "check the cable, before the PLC test starts. Only "
+                       "checks taught for the part are run, and a camera "
+                       "that is switched off checks nothing.")
+        self.rows(checks, (
+            ("Stripes", "The number, colour and spacing of the stripes, and "
+                        "the cable's colour."),
+            ("Object", "That the taught object is there, by its picture."),
+            ("Optical", "A, from the cap's tip to where the foam starts, and "
+                        "B, the foam's length, against their limits in mm. "
+                        "Also that the cap has the colour it was taught "
+                        "with."),
+        ))
+
+        results = self.card(body, "What the camera results mean", icon='list')
+        self.rows(results, (
+            ("PASS", "Every check taught for the part passed."),
+            ("NG", "The part is wrong. Stripes: the count, a stripe's colour, "
+                   "the spacing or the cable's colour. Optical: A or B is "
+                   "outside its limits."),
+            ("ERROR", "The cap is another colour than taught, for example "
+                      "OPTICAL ERROR GREEN CAP; or the part could not be "
+                      "judged: the cap or foam was not found, or the picture "
+                      "is blurred, too dark or too bright."),
+            ("No cable", "The stripe check found no cable. Nothing is saved: "
+                         "place the cable and press START again."),
+        ))
+        self.paragraph(results,
+                       "NG and ERROR both save the cable as NG. It gets no "
+                       "label, and the PLC test does not start.")
+
+        teaching = self.card(body, "Teaching the stripes and the optical "
+                                   "measurement", icon='box')
+        self.rows(teaching, (
+            ("Stripes", "Press Teach New Part on the camera's STRIPES tab and "
+                        "capture a good part. Draw the cable ROI and the "
+                        "stripes ROI, then choose the colours and the count. "
+                        "Choose the real colour of the stripes: if the "
+                        "picture shows another one, correct the exposure "
+                        "first."),
+            ("Optical", "Press Calibrate on the camera's OPTICAL tab once, "
+                        "with two points whose distance apart you know. Then "
+                        "press Teach New Part, draw the inspection area, the "
+                        "cap and the foam, and type the limits from the "
+                        "part's drawing."),
+            ("Afterwards", "Press Run Test with a good part, and then with a "
+                           "bad one."),
+        ))
+        self.paragraph(teaching, "Teach a part again when:")
+        self.bullets(teaching, (
+            "The camera was moved, refocused or set to another size. For the "
+            "optical measurement, calibrate again first.",
+            "The exposure or the lamp was changed and a good part no longer "
+            "passes.",
+            "The part's cap, stripes or foam changed.",
+            "The cap now lies elsewhere in the fixture. It is looked for only "
+            "where it was taught and a little round it.",
+        ))
+
+        trouble = self.card(body, "When a good part fails a camera check",
+                            icon='question')
+        self.rows(trouble, (
+            ("Wrong colour", "Check the lamp. Too bright a picture turns "
+                             "orange stripes nearly yellow, and changes the "
+                             "cap's colour: lower the exposure in the "
+                             "camera's Configure window, then teach the "
+                             "affected parts again."),
+            ("Extra stripe", "Clear away anything coloured beside the cable, "
+                             "and draw the cable ROI as narrow as the cable's "
+                             "movement allows."),
+            ("Cap not found", "Check that the cable has its cap and that it "
+                              "lies where it was taught."),
+            ("Foam not found", "Check that the foam is inside the inspection "
+                               "area and that nothing covers it."),
+        ))
+        self.paragraph(trouble,
+                       "Pictures of the tests are kept in the vision_captures "
+                       "folder for 30 days, and a smaller copy stays in the "
+                       "database. When the stripe check or the optical "
+                       "measurement gives ERROR, the camera's own picture is "
+                       "kept in that folder too, with raw in its name: send "
+                       "that one when reporting a problem.",
+                       muted=True)
 
     def archive_message(self):
         if self.archive_days is None:
