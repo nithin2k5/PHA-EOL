@@ -84,9 +84,9 @@ _MERGED = {"pale yellow": "yellow"}
 # Stripe colours that come in more than one shade on these cables, by the
 # hue, least chroma and least lightness every shade of them has: yellow
 # stripes come strong or pale, and a part taught on one passes the other.
-# White has too little chroma for it, and orange and green are too far round
-# in hue.
-_ANY_SHADE = {"yellow": {"hue": 100.0, "hue_tol": 22.0, "min_chroma": 12.0, "min_l": 50.0}}
+# White has too little chroma for it, and green is too far round in hue. So is
+# orange, but not by much: a bright picture washes it out to a hue of about 92.
+_ANY_SHADE = {"yellow": {"hue": 111.0, "hue_tol": 12.0, "min_chroma": 12.0, "min_l": 50.0}}
 
 
 def _fits(ref: dict) -> bool:
@@ -681,6 +681,9 @@ def _colour_room(group: dict) -> dict:
     taught, name = group["taught"], group["stripe_colour"]
     if taught["line"]:
         return taught
+    if name in _ANY_SHADE:
+        # Its shades have their own room; more would let washed-out orange in
+        return dict(taught, hue_tol=min(taught["hue_tol"], 13.0))
     others = [r for r in _SHIPPED.all() if not r.achromatic and r.name != name]
     own = float(hue_deg(taught["paint"]))
     gaps = [abs((own - float(hue_deg(r.lab)) + 180.0) % 360.0 - 180.0) for r in others]

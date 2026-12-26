@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from marker_engine.synthetic import COLOURS_BGR, make
+from marker_engine.colors import lab_to_bgr
 from vision_engine.stripes import stripe_check as stripes
 
 
@@ -427,6 +428,50 @@ class StripeCheckTests(unittest.TestCase):
                 for colours in ([taught, other, taught], [other] * 3):
                     bad = self.check.inspect("part", self.dark_slot(colours=colours, seed=1))
                     self.assertFalse(bad.ok, bad.error)
+
+    # What camera 1 shows of an orange and of a yellow cable (Lab), washed out
+    # by the light, and of the rusty metal beside them
+    WASHED = {"orange": (87.6, -0.9, 32.0), "yellow": (95.5, -10.5, 29.0),
+              "rust": (36.0, 15.0, 25.0)}
+
+    def washed(self, colour, slope=0.0, rust=False, centres=(370, 396, 422), foam=False, seed=0):
+        shade = {n: np.array(lab_to_bgr(v), float) for n, v in self.WASHED.items()}
+        ys, xs = np.mgrid[0:200, 0:800].astype(np.float32)
+        t = ys - 100 - slope * (xs - 396)
+        frame = np.full((200, 800, 3), 24.0)
+        if rust:
+            frame[(t > 8) & (t < 18) & (np.abs(xs - 425) < 32)] = shade["rust"]
+        if foam:
+            frame[(np.abs(t) < 24) & (xs > 442) & (xs < 700)] = 235
+        for x in centres:
+            frame[(np.abs(t) <= 9) & (np.abs(xs - x) <= 5)] = shade[colour]
+        plain = np.min([np.abs(xs - x) for x in centres], axis=0) > 5
+        frame[(np.abs(t + 3) <= 1.5) & plain & (xs < 442 if foam else True)] += 70
+        noise = np.random.default_rng(seed).normal(0, 3, frame.shape)
+        return cv2.GaussianBlur(np.clip(frame + noise, 0, 255).astype(np.uint8), (0, 0), 0.8)
+
+    def test_metal_beside_a_slanting_cable_is_not_stripes(self):
+        self.check.teach("part", self.washed("orange"), [self.slot_group("orange")])
+        for slope in (-0.07, -0.04, 0.0, 0.04, 0.07):
+            result = self.check.inspect("part", self.washed("orange", slope, True, seed=1))
+            self.assertTrue(result.ok, (slope, result.error))
+            for centres in ((370, 422), (344, 370, 396, 422)):
+                bad = self.check.inspect("part", self.washed("orange", slope, True, centres, seed=2))
+                self.assertFalse(bad.ok, (slope, centres))
+
+    def test_foam_against_the_stripes(self):
+        self.check.teach("part", self.washed("orange", foam=True), [self.slot_group("orange")])
+        self.assertTrue(self.check.inspect("part", self.washed("orange", 0.03, foam=True, seed=1)).ok)
+        self.assertFalse(self.check.inspect(
+            "part", self.washed("orange", foam=True, centres=(370, 396), seed=1)).ok)
+
+    def test_washed_out_orange_is_not_yellow(self):
+        for taught, other in (("orange", "yellow"), ("yellow", "orange")):
+            self.check.teach("part", self.washed(taught), [self.slot_group(taught)])
+            same = self.check.inspect("part", self.washed(taught, seed=1))
+            self.assertTrue(same.ok, same.error)
+            bad = self.check.inspect("part", self.washed(other, seed=1))
+            self.assertEqual(bad.judgement, "NG", (taught, bad.error))
 
     def test_every_stripe_painted_wrong(self):
         self.check.teach("part", self.dark_slot(), [self.slot_group()])

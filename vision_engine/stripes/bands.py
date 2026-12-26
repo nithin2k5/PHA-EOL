@@ -47,6 +47,9 @@ ANGLE_TOL = 8.0
 HEIGHT_TOL = 0.22
 WIDTH_RANGE = (0.5, 1.9)
 PITCH_TOL = 0.4
+# How far what lies against the group, such as a foam, may be from the
+# shade it had when taught (CIEDE2000)
+BESIDE_TOL = 20.0
 # Stripes further apart than this many pitches are not one group
 GROUP_GAP = 2.3
 # How far the jacket may be from its taught shade
@@ -457,6 +460,42 @@ def _across(view: View, axis: Axis, height: float, line: _Line, plain) -> np.nda
     return np.median(strip[:, plain], axis=1)
 
 
+def _beside(covers: List[Band], group: List[Band]) -> List[dict]:
+    """What is too wide for a stripe and lies wholly to one side of the
+    group, such as the foam it is painted next to: its side and its shade."""
+    return [{"side": -1 if c.end <= group[0].start else 1, "lab": [float(v) for v in c.lab]}
+            for c in covers if c.end <= group[0].start or c.start >= group[-1].end]
+
+
+def _was_beside(cover: Band, group: List[Band], taught: dict) -> bool:
+    """True if `cover` is what lay on that side of the good part's group."""
+    return any(b["side"] == was["side"]
+               and float(delta_e_2000(np.array(b["lab"]), np.array(was["lab"]))) <= BESIDE_TOL
+               for b in _beside([cover], group) for was in taught.get("beside") or [])
+
+
+def _along_paint(view: View, axis: Axis, bands: List[Band], jacket, paint,
+                 height: float, angle: float) -> Optional[Axis]:
+    """The line through the middles of the stripes themselves, within
+    ANGLE_TOL of the taught `angle`, or None when they don't give one."""
+    if len(bands) < 2 or bands[-1].centre - bands[0].centre < 1.2 * height:
+        return None
+    at, off = [], []
+    for b in bands:
+        tall, middle = _paint_height(view, axis, [(b.start, b.end)], jacket, paint, height, False)
+        if tall >= 0.4 * height and abs(middle) < height:
+            at.append(b.centre)
+            off.append(middle)
+    if len(at) < 2:
+        return None
+    slope, start = np.polyfit(at, off, 1)
+    turned = axis.angle + float(np.degrees(np.arctan(slope)))
+    if abs(turned - angle) > ANGLE_TOL:
+        return None
+    x, y = axis.point(0.0, float(start))
+    return Axis(float(x), float(y), turned)
+
+
 def _outline(view: View, axis: Axis, band: Band, height: float) -> np.ndarray:
     pts = [axis.point(s, t) for s, t in ((band.start, -height / 2), (band.end, -height / 2),
                                          (band.end, height / 2), (band.start, height / 2))]
@@ -717,6 +756,7 @@ def learn(frame: np.ndarray, area, roi, line: Optional[bool] = None) -> dict:
         "strength": float(np.median(_strengths(labs, jacket, paint, is_line)[0])),
         "relief": _relief(across, height).tolist(),
         "paints": labs.tolist(), "bands": group,
+        "beside": _beside(line_read.covers, group),
     }
 
 
@@ -731,6 +771,9 @@ def combine(reads: List[dict]) -> dict:
                     if first["pitch"] else None)
     for key in ("gaps", "jacket", "relief"):
         out[key] = np.round(np.median([r[key] for r in same], axis=0), 3).tolist()
+    # Only what every picture shows there
+    out["beside"] = [b for b in first["beside"]
+                     if all(any(b["side"] == o["side"] for o in r["beside"]) for r in same)]
     paints = np.concatenate([r["paints"] for r in same])
     paint = np.median(paints, axis=0)
     out["paint"] = np.round(paint, 3).tolist()
@@ -807,14 +850,18 @@ def _jacket_ok(lab, taught: dict) -> bool:
 
 def _coloured_places(view: View, taught: dict, area) -> List[Tuple[Axis, list]]:
     """Where rows of paint patches lie: of the taught colour first, then of
-    any colour, for a part painted wrong."""
+    any colour, for a part painted wrong; and for coloured paint, of the
+    taught colour as strong and light as taught, which leaves out rust or
+    brown metal that would run together with it."""
     jacket, paint = np.asarray(taught["jacket"]), np.asarray(taught["paint"])
     height, strength = taught["height"], taught["strength"]
     a, b = view.lab[..., 1] - jacket[1], view.lab[..., 2] - jacket[2]
     u = (paint[1:] - jacket[1:]) / max(np.linalg.norm(paint[1:] - jacket[1:]), 1e-6)
     along, off = a * u[0] + b * u[1], np.abs(-a * u[1] + b * u[0])
     masks = [(along > max(9.0, 0.4 * strength)) & (off < 0.7 * along),
-             np.hypot(a, b) > max(MIN_CHROMA, 0.4 * strength)]
+             np.hypot(a, b) > max(MIN_CHROMA, 0.4 * strength),
+             (along > max(9.0, 0.6 * strength)) & (off < 0.5 * along)
+             & (np.abs(view.lab[..., 0] - paint[0]) < taught["light_tol"] + 7.0)]
     gap = GROUP_GAP * taught["pitch"] if taught["pitch"] else 2 * taught["width"]
     places = []
     for mask in masks:
@@ -890,7 +937,35 @@ def _jacket_here(view: View, taught: dict, axis: Axis, seeds, s_lo: int, s_hi: i
 
 
 def _judge_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Optional[Reading]:
-    """Read and judge the group at one place, or None if there is none."""
+    """Read and judge the group at one place, or None if there is none.
+
+    Coloured metal close beside a slanting cable joins the patches of paint
+    and tilts the line through them, which then runs off the cable and reads
+    the metal as stripes. So a group that doesn't pass is read again along
+    its stripes' own middles, and that reading counts if it shows as many
+    stripes of the taught paint and less of anything else.
+    """
+    out = _read_place(view, taught, axis, row, any_shade)
+    if out is None or out.status == PASS or taught["line"]:
+        return out
+    right = [b for b in out.bands if same_paint(b.lab, taught, any_shade)]
+    along = _along_paint(view, out.axis, right, out.jacket, taught["paint"], taught["height"],
+                         taught["angle"])
+    if along is None:
+        return out
+    seeds = [(along.x + b.centre, along.y, b.width, taught["height"]) for b in right]
+    again = _read_place(view, taught, along, seeds, any_shade)
+    if again is None:
+        return out
+    kept = sum(same_paint(b.lab, taught, any_shade) for b in again.bands)
+    if kept >= len(right) and len(again.bands) - kept <= len(out.bands) - len(right) \
+            and len(again.reasons) <= len(out.reasons):
+        return again
+    return out
+
+
+def _read_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Optional[Reading]:
+    """One reading for _judge_place, along `axis`."""
     height, width, line = taught["height"], taught["width"], taught["line"]
     gap = GROUP_GAP * taught["pitch"] if taught["pitch"] else 4 * width
     reach = int(taught["span"] + 2 * gap + 3 * height)
@@ -926,7 +1001,8 @@ def _judge_place(view: View, taught: dict, axis: Axis, row, any_shade) -> Option
     # ── Is it on a cable, and can the picture be trusted? ──
     faults, wrong = [], []
     inside = (group[0].start - gap, group[-1].end + gap)
-    lying = [b for b in read.covers + [b for b in group if not same_paint(b.lab, taught, any_shade)]
+    covers = [c for c in read.covers if not _was_beside(c, group, taught)]
+    lying = [b for b in covers + [b for b in group if not same_paint(b.lab, taught, any_shade)]
              if b.start < inside[1] and b.end > inside[0]]
     if any(_crosses(view, axis, height, b) for b in lying):
         faults.append("something lies over the cable at the stripes")
@@ -1075,6 +1151,13 @@ def judge(frame: np.ndarray, taught: dict, area, roi=None,
         look = (max(0, int(x)), look[1], int(w), look[3])
     find = _pattern_places if taught["line"] else _coloured_places
     readings: List[Reading] = []
+
+    def right(r: Reading) -> int:
+        return sum(same_paint(b.lab, taught, any_shade) for b in r.bands)
+
+    def rank(r: Reading):
+        # On a cable, then passing, then showing most of the taught stripes
+        return (r.on_cable, r.status == PASS, right(r), -abs(len(r.bands) - taught["count"]))
     for axis, row in find(view, taught, look):
         reading = _judge_place(view, taught, axis, row, any_shade)
         if reading is None or not reading.bands:
@@ -1083,20 +1166,20 @@ def judge(frame: np.ndarray, taught: dict, area, roi=None,
                 look[0] <= axis.x + b.centre <= look[0] + look[2] for b in reading.bands):
             continue
         # The same stripes found again, by another search or by their other
-        # half: another cable lies at least a cable's thickness away
+        # half: another cable lies at least a cable's thickness away. The
+        # better reading counts, not the first: that may be of metal beside
+        # the stripes
         spots = [b.polygon.mean(axis=0) for b in reading.bands]
-        if any((np.abs(p - b.polygon.mean(axis=0)) < [0.5 * height, 0.9 * height]).all()
-               for p in spots for r in readings for b in r.bands):
+        same = [r for r in readings if any(
+            (np.abs(p - b.polygon.mean(axis=0)) < [0.5 * height, 0.9 * height]).all()
+            for p in spots for b in r.bands)]
+        if any(rank(r) >= rank(reading) for r in same):
             continue
-        readings.append(reading)
+        readings = [r for r in readings if not any(r is s for s in same)] + [reading]
     if not readings:
         return _bare_cable(view, taught)
 
-    def right(r: Reading) -> int:
-        return sum(same_paint(b.lab, taught, any_shade) for b in r.bands)
-    # On a cable, then passing, then showing most of the taught stripes
-    readings.sort(key=lambda r: (r.on_cable, r.status == PASS, right(r),
-                                 -abs(len(r.bands) - taught["count"])), reverse=True)
+    readings.sort(key=rank, reverse=True)
     best = readings[0]
     if right(best) < min(2, taught["count"]) and (not best.on_cable or best.odd_height):
         # Specks on the bench, not stripes
