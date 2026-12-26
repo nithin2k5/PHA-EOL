@@ -482,6 +482,8 @@ class EOLTesterGUI:
         self.machineOnPLCCoilAddress = ""
         self.alertOnPLCCoilAddress = ""
         self.pushButtonPLCAddress = ""      # of the machine's push button, if read here
+        self.push_button_held = False       # the PLC leaves starting to the console
+        self.next_cycle_job = None          # prepare_next_cycle(), once due
         self.startButtonPLCCoilAddress = self.START_BUTTON_ADDRESS
         self.partRunningSerialExists = False
         
@@ -902,7 +904,7 @@ class EOLTesterGUI:
 
         def taken(missing):
             self.taking_pictures = False
-            if self.pushButtonPLCAddress:
+            if self.push_button_held:
                 # As it is now, not as last polled: it may just have started
                 self.latest_plc_status = (self.read_process_status_values()
                                           or self.latest_plc_status)
@@ -913,7 +915,7 @@ class EOLTesterGUI:
                 # Nothing to judge the cable by, so it fails whatever the
                 # PLC would say of it
                 self.after_camera_checks(self.save_camera_ng)
-            elif self.pushButtonPLCAddress and at_home and not self.plc_waiting():
+            elif self.push_button_held and at_home and not self.plc_waiting():
                 # Telling it to start again would cut into the pull
                 self.trace("THE PLC STARTED BY ITSELF while the pictures were taken - it "
                            "must ignore its push button while Machine On is off")
@@ -979,7 +981,7 @@ class EOLTesterGUI:
                               f" - {self.last_plc_error}")
         if failed:
             self.plc_test_started = None
-            if self.pushButtonPLCAddress:
+            if self.push_button_held:
                 self.switch_machine_off()
             messagebox.showerror(
                 "Start Test",
@@ -2718,7 +2720,7 @@ class EOLTesterGUI:
                 self.rcvdTestRslt = False
                 return
 
-            if self.pushButtonPLCAddress:
+            if self.push_button_held:
                 self.switch_machine_off()
             self.score_spec_rows()
             kind = ("starting NG cable check" if self.startingNGCableValidation
@@ -2763,7 +2765,7 @@ class EOLTesterGUI:
             traceback.print_exc()
             self.safe_update_message(f"Error processing test results: {e}", "red")
 
-        self.root.after(1200, self.prepare_next_cycle)
+        self.next_cycle_job = self.root.after(1200, self.prepare_next_cycle)
 
     def switch_machine_off(self):
         """Switch Machine On off, so the PLC does not start by its own push button."""
@@ -2771,9 +2773,9 @@ class EOLTesterGUI:
                 and self.write_named_coil('MACHINE ON', self.machineOnPLCCoilAddress, False))
 
     def ready_machine(self):
-        """Machine On for the next cable; or off, when the console reads the
-        push button: the PLC then starts only once the pictures are taken."""
-        if self.pushButtonPLCAddress:
+        """Machine On for the next cable; or off, when the PLC leaves its push
+        button to the console and starts only once the pictures are taken."""
+        if self.push_button_held:
             return self.switch_machine_off()
         return self.write_machine_on_to_plc()
 
@@ -2836,9 +2838,14 @@ class EOLTesterGUI:
 
     def push_button_start(self):
         started = self.plc_test_started
-        if started and not (time.time() - started > self.START_TAKEN_TIME and self.plc_waiting()):
+        # A saved test waiting to be cleared away is over
+        if started and not self.next_cycle_job and not (
+                time.time() - started > self.START_TAKEN_TIME and self.plc_waiting()):
             # Not even into the pull: a second start would cut it short
             self.trace("PUSH BUTTON ignored - a test is running")
+            return
+        if not self.push_button_held:
+            self.plc_started_by_button()
             return
         if self.root.grab_current() is not None or getattr(self, 'starting_test', False):
             self.trace("PUSH BUTTON ignored - a window is waiting for an answer")
@@ -2850,14 +2857,50 @@ class EOLTesterGUI:
         finally:
             self.starting_test = False
 
+    def plc_started_by_button(self):
+        """Take the pictures now that the push button has started the PLC, and
+        judge them while it tests the cable. The PLC is told nothing: its
+        cycle is under way. When no pictures can be taken now, the cable is
+        checked as its result comes in."""
+        if self.camera_check_running:
+            self.trace("PUSH BUTTON pressed too early - the last cable is still being checked")
+            self.safe_update_message("Started too early - the last cable was still being "
+                                     "checked.", "red")
+            return
+        if self.next_cycle_job:
+            # The last cable is saved; clear it away now, not in the middle
+            # of this one's check
+            self.root.after_cancel(self.next_cycle_job)
+            self.next_cycle_job = None
+            if self.endingNGCableValidated:
+                self.prepare_next_cycle()
+                return
+            self.reset_test_parameters()
+            self.reset_dgv_spec_data()
+        elif self.rcvdTestRslt:
+            self.trace("PUSH BUTTON pressed before the last test was saved")
+            return
+        if not getattr(self, 'current_part_number', None):
+            self.trace("PUSH BUTTON pressed with no part loaded")
+            return
+        self.plc_test_started = time.time()
+        if self.startingNGCableValidation or self.endingNGCableValidation:
+            return      # a known-bad cable is checked by the PLC alone
+        if stripe_check is None or self.unconfigured_cameras():
+            return
+        self.trace("PUSH BUTTON pressed on the machine - taking the pictures")
+        self.pictures_first = True
+        self.start_camera_checks(
+            lambda missing: self.trace("PICTURES TAKEN - checking them during the PLC test"))
+
     def hold_machine(self):
         """Switch Machine On off while the cameras still check a cable the
         PLC is done with, so the machine's own push button does not start the
         next one. prepare_next_cycle() switches it on again after the save.
         """
         self.trace("HOLD - Machine On off until the camera check is saved")
-        # With the push button read by the console it is off already
-        if not self.pushButtonPLCAddress and not self.switch_machine_off():
+        # Where the PLC leaves its push button to the console it is off already
+        if not self.push_button_held and not self.switch_machine_off():
             self.trace("HOLD failed - the push button can still start a test")
         self.safe_update_message("Checking the cable on the cameras - do not start "
                                  "the next one.", "red")
@@ -2872,12 +2915,12 @@ class EOLTesterGUI:
                 self.prepare_next_cycle()
                 self.safe_update_message("No cable in the fixture, nothing saved - place "
                                          "the cable and press START again.", "red")
-            self.root.after(1200, ready)
+            self.next_cycle_job = self.root.after(1200, ready)
             return
         try:
             self.complete_test_cycle()
         finally:
-            self.root.after(1200, self.prepare_next_cycle)
+            self.next_cycle_job = self.root.after(1200, self.prepare_next_cycle)
 
     def score_spec_rows(self):
         """Fill Actual and Result on every spec row and count passes and fails."""
@@ -2897,6 +2940,7 @@ class EOLTesterGUI:
 
     def prepare_next_cycle(self):
         """Clear the finished test and hand the machine the next part."""
+        self.next_cycle_job = None
         try:
             self.trace("NEXT CYCLE - readings cleared, Machine On for the next part")
             self.reset_test_parameters()
@@ -3146,18 +3190,23 @@ class EOLTesterGUI:
                     self.startButtonPLCCoilAddress = file.read().strip()
             print(f"START button PLC Coil Address: {self.startButtonPLCCoilAddress}")
 
-            # Load the address the machine's push button is read from. Without
-            # the file the button starts the PLC by itself, as it always did.
+            # Load the address the machine's push button is read from. The PLC
+            # starts by itself on that button and the console takes the
+            # pictures. With START after the address (P0007 START) the PLC is
+            # one that leaves starting to the console, once it has them.
             push_path = data_files.path(data_files.PUSH_BUTTON_PLC_ADDRESS)
             if os.path.exists(push_path):
                 with open(push_path, 'r') as file:
-                    address = file.read().strip().upper()
+                    words = file.read().upper().split()
+                address = words[0] if words else ""
                 try:
                     if address[:1] not in ('M', 'P'):
                         raise ValueError(address)
                     bit_address(address)
                     self.pushButtonPLCAddress = address
-                    print(f"Push button PLC address: {address}")
+                    self.push_button_held = words[1:] == ["START"]
+                    print(f"Push button PLC address: {address}"
+                          + (", started by the console" if self.push_button_held else ""))
                 except ValueError:
                     print(f"⚠️ WARNING: PushButtonPLCAddress.txt holds '{address}', not an "
                           f"M or P address - the push button is not read")

@@ -186,9 +186,10 @@ class ConsoleVisionTest(unittest.TestCase):
             self.result()
             self.assertEqual(order, ["OK", False, True])
 
-    def push_button(self):
+    def push_button(self, held=True):
         """A console that reads the push button, with a PLC at HOME."""
         self.button = False
+        self.gui.push_button_held = held
         self.gui.pushButtonPLCAddress, self.gui.machineOnPLCCoilAddress = "P0008", "M1000"
         self.gui.process_addresses = [f"M{n}" for n in range(8)]
         self.gui.latest_plc_status = {"M0": True, "M1": True}
@@ -232,6 +233,34 @@ class ConsoleVisionTest(unittest.TestCase):
             self.assertEqual(order, ["start", False, "OK", False])
             self.press()
             self.until(lambda: order.count("start") == 2)
+
+    def test_button_that_starts_the_plc_takes_the_pictures(self):
+        self.teach()
+        self.push_button(held=False)
+        saved = []
+        self.gui.save_testing_data.side_effect = saved.append
+        with mock.patch.object(self.gui, "write_named_coil", return_value=True), \
+                mock.patch.object(self.gui, "check_traceability_duplicate", return_value=False), \
+                mock.patch.object(self.gui, "score_spec_rows"):
+            # Good, bad and good again, each pressed before the last is cleared away
+            for kw, verdict in (({}, "OK"), (dict(foam_end=740), "NG"), ({}, "OK")):
+                self.stream.frame = drawn.scene(seed=3, **kw)
+                self.press()
+                self.until(lambda: not self.gui.rcvdTestRslt and self.gui.camera_checks_done)
+                self.gui.passCounter, self.gui.deviceToRead = 0, []
+                self.gui.rcvdTestRslt = True
+                self.gui.test_result_command()
+                self.assertEqual(saved.pop(), verdict)
+                self.assertEqual(saved, [])
+                self.assertTrue(self.gui.next_cycle_job)
+        self.gui.start_plc_test.assert_not_called()
+
+    def test_result_during_the_pictures_of_a_button_test_counts(self):
+        self.push_button(held=False)
+        self.gui.take_pictures = lambda number, checks: time.sleep(0.5) or []
+        self.gui.push_button_start()
+        self.assertTrue(self.gui.camera_check_running)
+        self.assertFalse(self.gui.taking_pictures)
 
     def test_plc_that_starts_by_itself_is_not_started_again(self):
         self.teach()

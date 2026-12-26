@@ -183,21 +183,20 @@ class HelpConsole(Page):
                                 "machine start. The pictures are judged while "
                                 "it runs. Use this one for parts with a camera "
                                 "check: the pull cannot spoil the pictures."),
-            ("Push button", "Works like START on screen when "
-                            "PushButtonPLCAddress.txt, in the application's "
-                            "folder, holds the button's address in the PLC, "
-                            "and the PLC ignores the button while Machine On "
-                            "is off. Without that file the button starts the "
-                            "machine straight away and the pictures are taken "
-                            "after the test: leave the cable in place until "
-                            "the camera results show."),
+            ("Push button", "The button on the machine starts it straight "
+                            "away. The cameras take their pictures at the "
+                            "same moment and check them while it runs. The "
+                            "application reads the button at the address in "
+                            "PushButtonPLCAddress.txt, in its folder; without "
+                            "it the pictures are taken after the test, so "
+                            "leave the cable in place until the camera "
+                            "results show."),
         ))
         self.paragraph(start,
                        "The cable is saved once the machine and the cameras "
                        "are both done. Wait for that before starting the next "
-                       "one. While the cameras are still checking, the "
-                       "application switches Machine On off to hold the "
-                       "machine, and START and Next Model are refused.")
+                       "one: until then START and Next Model are refused, but "
+                       "the push button may still start the machine.")
         self.paragraph(start, "When a test does not start:")
         self.rows(start, (
             ("(not set)", "\"Machine On (not set)\" means that "
