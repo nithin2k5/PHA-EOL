@@ -7,6 +7,7 @@ os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 import sys
 import faulthandler
+import threading
 import time as _time
 
 
@@ -59,6 +60,56 @@ if __name__ == "__main__" and _already_running():
         None, "EOL Tester is already running.\n\nUse the window that is already open.",
         "EOL Tester", 0x40 | 0x40000)          # information icon, on top
     sys.exit(0)
+
+
+class _OutputLog:
+    """What the consoles print, kept in logs/terminal.log when there is no
+    terminal: the program built by install.sh has none. At MAX_SIZE the file
+    becomes terminal.old.log and a new one is started."""
+
+    MAX_SIZE = 5_000_000
+    encoding = "utf-8"
+
+    def __init__(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        self._path = os.path.join(folder, "terminal.log")
+        self._old = os.path.join(folder, "terminal.old.log")
+        self._lock = threading.RLock()
+        self._open()
+
+    def _open(self):
+        self._file = open(self._path, "a", buffering=1, encoding="utf-8", errors="replace")
+        self._size = os.path.getsize(self._path)
+
+    def write(self, text):
+        with self._lock:
+            try:
+                if self._size > self.MAX_SIZE:
+                    self._file.close()
+                    try:
+                        os.replace(self._path, self._old)
+                    finally:
+                        self._open()
+                self._file.write(text)
+                self._size += len(text)
+            except (OSError, ValueError):
+                pass            # a full disk must not stop a test
+        return len(text)
+
+    def flush(self):
+        pass                    # each line is written as it ends
+
+    def isatty(self):
+        return False
+
+
+if __name__ == "__main__" and sys.stdout is None:
+    try:
+        sys.stdout = sys.stderr = _OutputLog(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"))
+        print("--- EOL Tester started %s" % _time.strftime("%Y-%m-%d %H:%M:%S"))
+    except OSError:
+        pass
 
 import tkinter as tk
 from tkinter import ttk, messagebox

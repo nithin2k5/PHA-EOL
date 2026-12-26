@@ -522,6 +522,11 @@ class HelpConsole(Page):
             ("Wait", "The last cable is still being checked or saved."),
         ))
 
+        self.paragraph(stopped,
+                       "Each step of a test is printed in the terminal. The "
+                       "installed program has none: its lines are in "
+                       "terminal.log, in the logs folder beside it.")
+
         label = self.card(body, "When an OK cable gets no label", icon='question')
         self.rows(label, (
             ("Barcode Type", "Check in Settings that the part has one, and not "
