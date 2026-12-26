@@ -42,6 +42,7 @@ class Page:
 
         area = ui.scrollable(root)
         area.pack(fill='both', expand=True)
+        self.area = area
 
         self.build(area.body)
 
@@ -113,7 +114,69 @@ class HelpConsole(Page):
         self.archive_days = archive_days
         super().__init__(root)
 
+    # Each tab's title, and the method that fills it when first opened
+    TABS = (
+        ("Getting started", 'build_getting_started'),
+        ("Testing", 'build_starting'),
+        ("PLC", 'build_plc'),
+        ("Cameras", 'build_vision'),
+        ("Teaching", 'build_teaching'),
+        ("Problems", 'build_problems'),
+    )
+
     def build(self, body):
+        # Above the scrolling area, so the tabs stay in reach further down
+        wrap = tk.Frame(self.root, bg=ui.APP_BG)
+        wrap.pack(fill='x', padx=ui.PAD_LARGE, pady=(ui.PAD, 0), before=self.area)
+        bar = tk.Frame(wrap, bg=ui.APP_BG)
+        bar.pack(fill='x')
+        tk.Frame(wrap, bg=ui.BORDER, height=1).pack(fill='x')
+
+        self.tabs, self.tab_pages, self.shown_tab = {}, {}, None
+        for title, _ in self.TABS:
+            self.add_tab(bar, title)
+        self.show_tab(self.TABS[0][0])
+
+    def add_tab(self, bar, title):
+        """A tab as on the Vision page: the open one is underlined."""
+        tab = tk.Frame(bar, bg=ui.APP_BG, cursor='hand2')
+        tab.pack(side='left')
+        mark = tk.Frame(tab, bg=ui.APP_BG, height=4)
+        mark.pack(side='bottom', fill='x')
+        name = tk.Label(tab, text=title, bg=ui.APP_BG, fg=ui.TEXT_MUTED,
+                        font=(ui.FONT_FAMILY, 13, 'bold'), padx=18, pady=8)
+        name.pack()
+        self.tabs[title] = (tab, name, mark)
+        for part in (tab, name):
+            part.bind('<Button-1>', lambda event: self.show_tab(title))
+            part.bind('<Enter>', lambda event: self.paint_tab(title, hover=True))
+            part.bind('<Leave>', lambda event: self.paint_tab(title))
+
+    def paint_tab(self, title, hover=False):
+        tab, name, mark = self.tabs[title]
+        is_open = title == self.shown_tab
+        fill = ui.ACCENT_SOFT if hover and not is_open else ui.APP_BG
+        tab.config(bg=fill)
+        name.config(bg=fill, fg=ui.ACCENT if is_open else ui.TEXT_MUTED)
+        mark.config(bg=ui.ACCENT_FILL if is_open else fill)
+
+    def show_tab(self, title):
+        """Show one tab's cards from the top, building them the first time."""
+        if self.shown_tab:
+            self.tab_pages[self.shown_tab].pack_forget()
+        self.shown_tab = title
+        if title not in self.tab_pages:
+            page = self.tab_pages[title] = tk.Frame(self.area.body, bg=ui.APP_BG)
+            getattr(self, dict(self.TABS)[title])(page)
+        # Above the strip of air at the foot, once that is there
+        foot = [w for w in self.area.body.pack_slaves() if w not in self.tab_pages.values()]
+        self.tab_pages[title].pack(fill='x', **({'before': foot[0]} if foot else {}))
+        self.area.canvas.yview_moveto(0)
+        for each in self.tabs:
+            self.paint_tab(each)
+
+    def build_getting_started(self, body):
+        """What has to be set first, the consoles, signing in and opening."""
         setup = self.card(body, "Before testing can start", icon='box')
         self.paragraph(setup,
                        "A machine has to be identified and given somewhere to "
@@ -153,10 +216,6 @@ class HelpConsole(Page):
                       "Asks for a login."),
         ))
 
-        self.build_starting(body)
-        self.build_process_status(body)
-        self.build_vision(body)
-
         login = self.card(body, "Signing in", icon='shield')
         self.paragraph(login,
                        "Settings, Vision and Admin ask for an employee number and "
@@ -177,7 +236,7 @@ class HelpConsole(Page):
         ))
 
     def build_starting(self, body):
-        """The two ways to start a test, and what stops one from starting."""
+        """The two ways to start a test."""
         start = self.card(body, "Starting a test", icon='play')
         self.rows(start, (
             ("START on screen", "Both cameras take their pictures once the "
@@ -199,19 +258,9 @@ class HelpConsole(Page):
                        "are both done. Wait for that before starting the next "
                        "one: until then START and Next Model are refused, but "
                        "the push button may still start the machine.")
-        self.paragraph(start, "When a test does not start:")
-        self.rows(start, (
-            ("(not set)", "\"Machine On (not set)\" means that "
-                          "MachineOnPLCCoilAddress.txt is missing from the "
-                          "application's folder, or empty. It holds one "
-                          "address, such as M1000; ask the PLC programmer "
-                          "for this machine's. Open the application again "
-                          "after changing it."),
-            ("Not configured", "A camera is switched on but has no device. "
-                               "Choose it in Vision, or switch the camera "
-                               "off there."),
-            ("Wait", "The last cable is still being checked or saved."),
-        ))
+    def build_plc(self, body):
+        self.build_process_status(body)
+        self.build_vision_signals(body)
 
     # What each address in ProcessStatus.txt is, in the file's order (as
     # PROCESS_COIL_NAMES in test_console.py), and what it means
@@ -283,8 +332,32 @@ class HelpConsole(Page):
                        "judged by the measured values against their limits and "
                        "by the cameras; RESULT NG alone does not make it NG.")
 
+    def build_vision_signals(self, body):
+        """The cameras' verdict as the PLC gets it."""
+        signals = self.card(body, "What the PLC is told", icon='list')
+        self.rows(signals, (
+            ("M0088 on", "Vision PASS: every camera check taught for the part "
+                         "passed."),
+            ("M0089 on", "Vision NG or ERROR, also when there is no cable or "
+                         "no picture."),
+            ("Both off", "No camera check is taught for the part, the cameras "
+                         "are switched off, or the check is not done yet."),
+        ))
+        self.paragraph(signals,
+                       "The signal comes on as soon as the camera check is "
+                       "done, and goes off about a second after the cable is "
+                       "saved. The PLC has to wait for it before it gives its "
+                       "result, or it comes too late to count there. "
+                       "After vision NG or ERROR the application saves the "
+                       "cable as NG either way.")
+        self.paragraph(signals,
+                       "To check it, look in the terminal for WRITE VISION "
+                       "PASS or WRITE VISION NG, followed by accepted. If the "
+                       "PLC does not react to an accepted signal, its program "
+                       "has to be checked.")
+
     def build_vision(self, body):
-        """The camera checks: what they look at, their results, teaching."""
+        """The camera checks: what they look at, and their results."""
         checks = self.card(body, "The camera checks", icon='camera')
         self.paragraph(checks,
                        "Both cameras check the cable in every test. Only "
@@ -322,28 +395,8 @@ class HelpConsole(Page):
                        "pictures come first and a camera gives none, the PLC "
                        "test does not start.")
 
-        signals = self.card(body, "What the PLC is told", icon='list')
-        self.rows(signals, (
-            ("M0088 on", "Vision PASS: every camera check taught for the part "
-                         "passed."),
-            ("M0089 on", "Vision NG or ERROR, also when there is no cable or "
-                         "no picture."),
-            ("Both off", "No camera check is taught for the part, the cameras "
-                         "are switched off, or the check is not done yet."),
-        ))
-        self.paragraph(signals,
-                       "The signal comes on as soon as the camera check is "
-                       "done, and goes off about a second after the cable is "
-                       "saved. The PLC has to wait for it before it gives its "
-                       "result, or it comes too late to count there. "
-                       "After vision NG or ERROR the application saves the "
-                       "cable as NG either way.")
-        self.paragraph(signals,
-                       "To check it, look in the terminal for WRITE VISION "
-                       "PASS or WRITE VISION NG, followed by accepted. If the "
-                       "PLC does not react to an accepted signal, its program "
-                       "has to be checked.")
-
+    def build_teaching(self, body):
+        """Teaching parts to the cameras, and when to teach them again."""
         teaching = self.card(body, "Teaching the stripes and the optical "
                                    "measurement", icon='box')
         self.rows(teaching, (
@@ -370,6 +423,22 @@ class HelpConsole(Page):
             "The part's cap, stripes or foam changed.",
             "The cap now lies elsewhere in the fixture. It is looked for only "
             "where it was taught and a little round it.",
+        ))
+
+    def build_problems(self, body):
+        """What to do when a test does not start or a good part fails."""
+        stopped = self.card(body, "When a test does not start", icon='question')
+        self.rows(stopped, (
+            ("(not set)", "\"Machine On (not set)\" means that "
+                          "MachineOnPLCCoilAddress.txt is missing from the "
+                          "application's folder, or empty. It holds one "
+                          "address, such as M1000; ask the PLC programmer "
+                          "for this machine's. Open the application again "
+                          "after changing it."),
+            ("Not configured", "A camera is switched on but has no device. "
+                               "Choose it in Vision, or switch the camera "
+                               "off there."),
+            ("Wait", "The last cable is still being checked or saved."),
         ))
 
         trouble = self.card(body, "When a good part fails a camera check",
