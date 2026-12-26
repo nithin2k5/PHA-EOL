@@ -152,6 +152,7 @@ class HelpConsole(Page):
                       "Asks for a login."),
         ))
 
+        self.build_starting(body)
         self.build_vision(body)
 
         login = self.card(body, "Signing in", icon='shield')
@@ -173,14 +174,49 @@ class HelpConsole(Page):
             "on the navigation, which stays on the left the whole time.",
         ))
 
+    def build_starting(self, body):
+        """The two ways to start a test, and what stops one from starting."""
+        start = self.card(body, "Starting a test", icon='play')
+        self.rows(start, (
+            ("START on screen", "Both cameras take their pictures once the "
+                                "cable lies still, and only then does the "
+                                "machine start. The pictures are judged while "
+                                "it runs. Use this one for parts with a camera "
+                                "check: the pull cannot spoil the pictures."),
+            ("Push button", "Works like START on screen when "
+                            "PushButtonPLCAddress.txt, in the application's "
+                            "folder, holds the button's address in the PLC, "
+                            "and the PLC ignores the button while Machine On "
+                            "is off. Without that file the button starts the "
+                            "machine straight away and the pictures are taken "
+                            "after the test: leave the cable in place until "
+                            "the camera results show."),
+        ))
+        self.paragraph(start,
+                       "The cable is saved once the machine and the cameras "
+                       "are both done. Wait for that before starting the next "
+                       "one. While the cameras are still checking, the "
+                       "application switches Machine On off to hold the "
+                       "machine, and START and Next Model are refused.")
+        self.paragraph(start, "When a test does not start:")
+        self.rows(start, (
+            ("(not set)", "\"Machine On (not set)\" means that "
+                          "MachineOnPLCCoilAddress.txt is missing from the "
+                          "application's folder, or empty. It holds one "
+                          "address, such as M1000; ask the PLC programmer "
+                          "for this machine's. Open the application again "
+                          "after changing it."),
+            ("Not configured", "A camera is switched on but has no device. "
+                               "Choose it in Vision, or switch the camera "
+                               "off there."),
+            ("Wait", "The last cable is still being checked or saved."),
+        ))
+
     def build_vision(self, body):
         """The camera checks: what they look at, their results, teaching."""
         checks = self.card(body, "The camera checks", icon='camera')
         self.paragraph(checks,
-                       "When START is pressed, both cameras take their "
-                       "pictures once the cable lies still. The PLC test "
-                       "starts straight after, and the pictures are judged "
-                       "while it runs. Only "
+                       "Both cameras check the cable in every test. Only "
                        "checks taught for the part are run, and a camera "
                        "that is switched off checks nothing.")
         self.rows(checks, (
@@ -203,15 +239,17 @@ class HelpConsole(Page):
                       "OPTICAL ERROR GREEN CAP; or the part could not be "
                       "judged: the cap or foam was not found, or the picture "
                       "is blurred, too dark or too bright."),
-            ("No cable", "The stripe check found no cable. Nothing is saved: "
-                         "wait for the machine to finish, then place the "
-                         "cable and press START again."),
+            ("No cable", "The stripe check found no cable. Nothing is saved "
+                         "when the pictures were taken before the machine "
+                         "started: wait for it to finish, place the cable and "
+                         "start again. When they were taken after the test, "
+                         "it is saved as NG."),
         ))
         self.paragraph(results,
                        "NG and ERROR both save the cable as NG, whatever the "
-                       "PLC test says, and it gets no label. If a camera "
-                       "gives no picture at all, the PLC test does not "
-                       "start.")
+                       "PLC test says, and it gets no label. If the "
+                       "pictures come first and a camera gives none, the PLC "
+                       "test does not start.")
 
         teaching = self.card(body, "Teaching the stripes and the optical "
                                    "measurement", icon='box')

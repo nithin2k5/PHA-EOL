@@ -186,6 +186,59 @@ class ConsoleVisionTest(unittest.TestCase):
             self.result()
             self.assertEqual(order, ["OK", False, True])
 
+    def push_button(self, status=None):
+        """A console that reads the push button, with a PLC at HOME."""
+        self.button = False
+        self.gui.pushButtonPLCAddress, self.gui.machineOnPLCCoilAddress = "P0008", "M1000"
+        self.gui.process_addresses = [f"M{n}" for n in range(8)]
+        self.gui.latest_plc_status = status or {"M0": True, "M1": True}
+        self.gui.plc_client.read_discrete_inputs.side_effect = lambda *a, **kw: mock.Mock(
+            isError=lambda: False, bits=[self.button])
+        self.addCleanup(setattr, self.gui, "watching_push_button", False)
+        self.gui.start_push_button_watch()
+        self.until(lambda: self.gui.plc_client.read_discrete_inputs.call_count > 1)
+
+    def press(self):
+        self.button = True
+        count = self.gui.plc_client.read_discrete_inputs.call_count
+        self.until(lambda: self.gui.plc_client.read_discrete_inputs.call_count > count + 2)
+        self.button = False
+        self.until(lambda: self.gui.plc_client.read_discrete_inputs.call_count > count + 5)
+        self.root.update()
+
+    def test_push_button_starts_like_start(self):
+        self.teach()
+        self.push_button()
+        order = []
+        self.gui.save_testing_data.side_effect = order.append
+        self.gui.start_plc_test.side_effect = lambda: (
+            order.append("start"), setattr(self.gui, "plc_test_started", time.time()),
+            setattr(self.gui, "latest_plc_status", {"M0": True}))       # it leaves HOME
+        self.stream.frame = drawn.scene(seed=3)
+        with mock.patch.object(self.gui, "write_named_coil",
+                               side_effect=lambda name, address, on: order.append(on) or True):
+            before = self.stream.count
+            self.press()
+            self.until(lambda: order)
+            self.assertGreaterEqual(self.stream.count, before + 3)
+            self.press()                    # while the test runs: not again
+            self.until(lambda: self.gui.camera_checks_done)
+            self.result()
+            # Machine On stays off between tests, so the PLC cannot start alone
+            self.assertEqual(order, ["start", False, "OK", False])
+            self.press()
+            self.until(lambda: order.count("start") == 2)
+
+    def test_plc_that_starts_by_itself_is_not_started_again(self):
+        self.teach()
+        self.push_button()
+        self.stream.frame = drawn.scene(seed=3)
+        with mock.patch.object(self.gui, "start_check_async") as watched:
+            self.gui.start_test_click()
+            self.gui.latest_plc_status = {"M0": True, "M1": False}
+            self.until(lambda: watched.called)
+        self.gui.start_plc_test.assert_not_called()
+
     def test_error_showing_the_verdict_still_saves_ng(self):
         self.teach()
         with mock.patch.object(self.gui.cam1_view, "hold", side_effect=RuntimeError):
