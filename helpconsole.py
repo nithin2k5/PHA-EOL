@@ -121,6 +121,7 @@ class HelpConsole(Page):
         ("PLC", 'build_plc'),
         ("Cameras", 'build_vision'),
         ("Teaching", 'build_teaching'),
+        ("Labels", 'build_labels'),
         ("Problems", 'build_problems'),
     )
 
@@ -425,6 +426,51 @@ class HelpConsole(Page):
             "where it was taught and a little round it.",
         ))
 
+    def build_labels(self, body):
+        """The printed label, its scan, and the labels on the part's image."""
+        printed = self.card(body, "The printed label", icon='clipboard')
+        self.paragraph(printed,
+                       "A label is printed only for a cable saved as OK: every "
+                       "measured value within its limits, every camera check "
+                       "passed, and the test stored in the database. An NG "
+                       "cable gets no label and no lot number.")
+        self.rows(printed, (
+            ("Barcode Type", "Chosen for each part in Settings, from the names "
+                             "in BarcodePrintFileNames.txt."),
+            ("Label file", "The design, in a .prn file of the same name in the "
+                           "application's folder: LABEL-A needs LABEL-A.prn. "
+                           "Load the part again after changing it."),
+            ("Printer", "The Windows printer named by LABEL_PRINTER_NAME in "
+                        "the .config file. Here: "
+                        + str(config.get('LABEL_PRINTER_NAME', 'EOL_LABEL_PRNTR')) + "."),
+        ))
+
+        scan = self.card(body, "Scanning the printed label", icon='list')
+        self.paragraph(scan,
+                       "After printing, scan the label in the box that opens "
+                       "on the Test console.")
+        self.rows(scan, (
+            ("OK", "The label carries this cable's traceability code."),
+            ("NG", "It carries another code. Do not fix it to the part: paste "
+                   "it in the production log book as NG."),
+            ("***", "The label was not scanned in time, or could not be read."),
+        ))
+
+        image = self.card(body, "The labels on the part's image", icon='box')
+        self.paragraph(image,
+                       "They show the part-presence sensors: steady green when "
+                       "the sensor is on, blinking when it is off.")
+        self.rows(image, (
+            ("Placing them", "In Settings, load the part's image and drag the "
+                             "labels onto it. Double-click the ON or OFF text "
+                             "under Label Details to change it."),
+            ("Names", "partlabels.txt holds the 16 names, separated by commas: "
+                      "three characters each, all different."),
+            ("Sensors", "InputSensors.txt holds the sensors' addresses, "
+                        "separated by commas. The first belongs to the first "
+                        "label, and so on."),
+        ))
+
     def build_problems(self, body):
         """What to do when a test does not start or a good part fails."""
         stopped = self.card(body, "When a test does not start", icon='question')
@@ -439,6 +485,17 @@ class HelpConsole(Page):
                                "Choose it in Vision, or switch the camera "
                                "off there."),
             ("Wait", "The last cable is still being checked or saved."),
+        ))
+
+        label = self.card(body, "When an OK cable gets no label", icon='question')
+        self.rows(label, (
+            ("Barcode Type", "Check in Settings that the part has one, and not "
+                             "NO-LABEL."),
+            ("Label file", "\"No barcode template content available\" in the "
+                           "terminal means the part's .prn file is missing "
+                           "from the application's folder, or empty."),
+            ("Printer", "\"Printing failed\" shows why. Check that the printer "
+                        "is on and has the name shown under Labels."),
         ))
 
         trouble = self.card(body, "When a good part fails a camera check",
