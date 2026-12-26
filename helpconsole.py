@@ -177,8 +177,10 @@ class HelpConsole(Page):
         """The camera checks: what they look at, their results, teaching."""
         checks = self.card(body, "The camera checks", icon='camera')
         self.paragraph(checks,
-                       "When START is pressed, camera 1 and then camera 2 "
-                       "check the cable, before the PLC test starts. Only "
+                       "When START is pressed, both cameras take their "
+                       "pictures once the cable lies still. The PLC test "
+                       "starts straight after, and the pictures are judged "
+                       "while it runs. Only "
                        "checks taught for the part are run, and a camera "
                        "that is switched off checks nothing.")
         self.rows(checks, (
@@ -202,11 +204,14 @@ class HelpConsole(Page):
                       "judged: the cap or foam was not found, or the picture "
                       "is blurred, too dark or too bright."),
             ("No cable", "The stripe check found no cable. Nothing is saved: "
-                         "place the cable and press START again."),
+                         "wait for the machine to finish, then place the "
+                         "cable and press START again."),
         ))
         self.paragraph(results,
-                       "NG and ERROR both save the cable as NG. It gets no "
-                       "label, and the PLC test does not start.")
+                       "NG and ERROR both save the cable as NG, whatever the "
+                       "PLC test says, and it gets no label. If a camera "
+                       "gives no picture at all, the PLC test does not "
+                       "start.")
 
         teaching = self.card(body, "Teaching the stripes and the optical "
                                    "measurement", icon='box')

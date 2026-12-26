@@ -50,6 +50,21 @@ class Replay:
 
 
 class StripeCheckTests(unittest.TestCase):
+    def test_frames_taken_beforehand_are_judged_like_the_camera(self):
+        self.check.teach("part", [cable(seed=n) for n in range(5)], [group()])
+        need = stripes.FRAMES_REQUIRED
+        good = [cable(seed=n) for n in range(10, 10 + need)]
+        bad = [cable((370, 400), seed=n) for n in range(20, 20 + need)]
+        judged = lambda frames: self.check.inspect("part", frames=frames).judgement
+        with patch.object(stripes, "STEADY_TIMEOUT_S", 0), \
+                patch.object(stripes, "LIVE_TIMEOUT_S", 0):      # slow judging is no reason
+            self.assertEqual(judged(good), "OK")
+            self.assertEqual(judged(bad), "NG")
+            self.assertEqual(judged(good[:-1] + bad[:1] + good), "OK")   # a fresh set
+            self.assertEqual(judged(good[:-1] + bad[:1] + good[:2]), "NG")
+            self.assertEqual(judged(good[:2]), "ERROR")
+            self.assertEqual(judged([]), "ERROR")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

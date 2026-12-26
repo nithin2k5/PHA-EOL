@@ -410,8 +410,9 @@ class StripeCheck:
         self._learn_colours(model["groups"])
         return model
 
-    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None) -> "StripeResult":
-        return inspect(self, part_number, frame)
+    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None,
+                frames: Optional[List[np.ndarray]] = None) -> "StripeResult":
+        return inspect(self, part_number, frame, frames)
 
 
 _CHECKS = {}
@@ -772,7 +773,11 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[dic
     A move starts the set again. Frames that disagree start a fresh set too,
     until LIVE_TIMEOUT_S; then the last such set gives a verdict that is
     never OK. Returns (results, the frame judged), or (None, why not).
+
+    `stream` may be a camera.Recording: its frames are then all there is to
+    judge by, however long that takes.
     """
+    recorded = isinstance(stream, camera.Recording)
     scale = time_scale(frame_size)
     # The preview may still contain a frame from before START.
     last = stream.frames_read()
@@ -800,11 +805,12 @@ def _inspect_live(check: StripeCheck, part_number: str, stream, groups: List[dic
             mixed, window = window, []
             print(f"[STRIPES] {part_number}: frames disagree, taking a fresh set")
         now = time.monotonic()
-        if now >= (deadline if mixed else steady_by):
+        if not recorded and now >= (deadline if mixed else steady_by):
             break
         frame, count = stream.read_after(count, timeout=2.0, copy=False)
     else:
-        return None, f"{check.name} stopped giving frames"
+        if not (recorded and (window or mixed)):
+            return None, f"{check.name} stopped giving frames"
 
     results = []
     if mixed is None and len(window) < FRAMES_REQUIRED:
@@ -869,10 +875,13 @@ def _checked_group(group: dict, frame_size) -> dict:
 
 
 def inspect(check: StripeCheck, part_number: str,
-            frame: Optional[np.ndarray] = None) -> StripeResult:
+            frame: Optional[np.ndarray] = None,
+            frames: Optional[List[np.ndarray]] = None) -> StripeResult:
     """Check one part's stripes: every taught group must pass.
 
-    By default judges fresh frames from the check's camera (see _inspect_live). Pass `frame` to judge a still image instead.
+    By default judges fresh frames from the check's camera (see _inspect_live). Pass `frame` to
+    judge a still image instead, or `frames` the camera took one after another
+    to judge those as if they came from it now.
     """
     start = time.time()
 
@@ -910,8 +919,11 @@ def inspect(check: StripeCheck, part_number: str,
                           f"but this part was taught at {fw}x{fh}.")
         results = _inspect_still(part_number, frame, groups, check.presets)
     else:
-        index, width, height = check.camera_settings()
-        stream = camera.acquire(index, width, height) if index >= 0 else None
+        if frames is not None:
+            stream = camera.Recording(frames)
+        else:
+            index, width, height = check.camera_settings()
+            stream = camera.acquire(index, width, height) if index >= 0 else None
         if stream is None:
             return _error(f"{check.name} not available")
         try:

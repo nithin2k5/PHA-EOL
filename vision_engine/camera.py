@@ -637,3 +637,76 @@ def grab(index: int, width: int = 1920, height: int = 1080,
         return stream.read(timeout=timeout)
     finally:
         stream.release()
+
+
+# How long take_still() waits for the picture to stop moving
+STILL_TIMEOUT_S = 3.0
+# The width frames are compared at, and the share of the picture that has to
+# change for something in it to have moved: about a cable's edge
+_STILL_WIDTH = 480
+_STILL_SHARE = 0.001
+
+
+def _for_comparing(frame: np.ndarray) -> np.ndarray:
+    height = max(1, round(frame.shape[0] * _STILL_WIDTH / frame.shape[1]))
+    small = cv2.resize(frame, (_STILL_WIDTH, height), interpolation=cv2.INTER_AREA)
+    if small.ndim == 3:
+        small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    return cv2.GaussianBlur(small, (3, 3), 0)
+
+
+def take_still(index: int, width: int, height: int, count: int,
+               timeout: float = STILL_TIMEOUT_S) -> Tuple[list, bool]:
+    """`count` frames in a row in which nothing moves, all taken after this
+    call, and whether they were still.
+
+    If the picture is still moving after `timeout`, the newest frames are
+    given with False. Without a camera, or when it stops, there are fewer
+    frames or none. The frames are shared and read-only, like peek().
+    """
+    stream = acquire(index, width, height)
+    if stream is None:
+        return [], False
+    try:
+        frames, first = [], None
+        seen = stream.frames_read()
+        deadline = None
+        while True:
+            # The first may wait for the camera to open and settle
+            frame, seen = stream.read_after(seen, timeout=2.0 if frames else 5.0, copy=False)
+            if frame is None:
+                return frames, False
+            now = time.monotonic()
+            deadline = deadline or now + timeout
+            small = _for_comparing(frame)
+            moved = (first is not None
+                     and (small.shape != first.shape
+                          or np.count_nonzero(cv2.absdiff(small, first) > _MOVED_LEVEL)
+                          > _STILL_SHARE * small.size))
+            if first is None or (moved and now < deadline):
+                frames, first = [], small
+            frames.append(frame)
+            if len(frames) >= count:
+                return frames[-count:], not moved
+    finally:
+        stream.release()
+
+
+class Recording:
+    """Frames taken earlier, read like a CameraStream."""
+
+    def __init__(self, frames):
+        self._frames = list(frames)
+
+    def frames_read(self) -> int:
+        return 0
+
+    def read_after(self, count: int, timeout: float = 0.0, *,
+                   copy: bool = True) -> Tuple[Optional[np.ndarray], int]:
+        if count >= len(self._frames):
+            return None, count
+        frame = self._frames[count]
+        return (frame.copy() if copy else frame), count + 1
+
+    def release(self):
+        pass

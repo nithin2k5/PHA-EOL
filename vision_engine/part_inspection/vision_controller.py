@@ -158,12 +158,14 @@ class VisionController:
 
     # ── Production Inspection ───────────────────────────────────────────────
 
-    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None) -> VisionResult:
+    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None,
+                frames: Optional[list] = None) -> VisionResult:
         """Judge one frame against a taught part.
 
         By default captures a fresh frame from the configured camera — the
         same path production uses. Pass `frame` to judge a still image
-        instead, without needing the part in front of a camera at all.
+        instead, without needing the part in front of a camera at all, or
+        `frames` the camera took one after another to judge the last of them.
         """
         start = time.time()
 
@@ -185,7 +187,10 @@ class VisionController:
             return _error("Model contains no templates")
 
         if frame is None:
-            frame = self._capture_frame()
+            if frames is None:
+                frame = self._capture_frame()
+            elif frames:
+                frame = frames[-1].copy()
             if frame is None:
                 return _error("Camera not available")
 

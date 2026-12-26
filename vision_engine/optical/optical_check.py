@@ -559,9 +559,11 @@ class OpticalCheck:
         self.save_model(model)
         return model, result
 
-    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None) -> OpticalResult:
+    def inspect(self, part_number: str, frame: Optional[np.ndarray] = None,
+                frames: Optional[List[np.ndarray]] = None) -> OpticalResult:
         """Measure one part as taught. By default on the check's camera, from
-        FRAMES frames averaged; pass `frame` to measure a still image instead."""
+        FRAMES frames averaged; pass `frame` to measure a still image instead,
+        or `frames` the camera took one after another to use the last of those."""
         start = time.time()
 
         def _error(msg: str, frames=None) -> OpticalResult:
@@ -576,6 +578,10 @@ class OpticalCheck:
         fw, fh = model["frame_size"]
         if frame is not None:
             frames = [frame]
+        elif frames is not None:
+            frames = [f.copy() for f in frames[-FRAMES:]]
+            if not frames:
+                return _error(f"No picture from {self.name}")
         else:
             index, width, height = self.camera_settings()
             stream = camera.acquire(index, width, height) if index >= 0 else None

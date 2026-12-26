@@ -575,6 +575,8 @@ class EOLTesterGUI:
         self.camera_streams = {}    # by camera source, e.g. "cam2"
         self.camera_check_running = False
         self.camera_checks_done = False     # this test's checks are in
+        self.taking_pictures = False        # START waits for the cameras' pictures
+        self.pictures_first = False         # this test's were taken before the PLC started
         self.after_camera_checks_do = None  # waiting for them, to save the part
         self.cam1_by_app = False            # camera 1 judged here, not by the PLC
         self.no_cable = False               # a stripe check found no cable in the fixture
@@ -831,11 +833,12 @@ class EOLTesterGUI:
     def start_test_click(self):
         """Start a test cycle on the loaded part.
 
-        The cameras check the cable first. Once they pass it, the part's
-        program-select coil and Machine On are written and the PLC is watched
-        as for any cycle, so the result is scored and saved as usual. A cable
-        the cameras fail is saved NG and never tested on the PLC. With no
-        cable in the fixture nothing is saved, and the test stops.
+        The cameras take their pictures first, while the cable lies still.
+        Then the part's program-select coil and Machine On are written and
+        the PLC tests the cable while the pictures are judged. The cable is
+        saved once both are done: NG if either failed it. With no cable in
+        the fixture nothing is saved. A camera that gives no picture to
+        judge fails the cable without the PLC test.
         """
         if not self.employee_validation_complete:
             messagebox.showwarning("Start Test", "Enter your employee code first.")
@@ -858,6 +861,10 @@ class EOLTesterGUI:
         if self.camera_check_running:
             self.safe_update_message("Checking the cable on the cameras - wait.", "red")
             return
+        # Its result is in but not saved yet; a new test would mix with it
+        if self.rcvdTestRslt:
+            self.safe_update_message("Saving the last test - wait.", "red")
+            return
         # Before the PLC is told anything, so an aborted test never starts
         if not self.cameras_ready_for_test():
             return
@@ -869,30 +876,30 @@ class EOLTesterGUI:
             self.start_plc_test()
             return
 
-        # The cameras check the cable first; the PLC test starts only once
-        # their verdicts are in, and not at all if one of them failed it
+        # The PLC moves the cable, so it starts only once the pictures are taken
         part = self.current_part_number
-        self.camera_checks_done = False
-        self.safe_update_message("Checking the cable on the cameras...", "blue")
+        self.pictures_first = True
+        self.taking_pictures = True
+        self.safe_update_message("Taking the cable's pictures - keep it still...", "blue")
 
-        def checked():
+        def taken(missing):
+            self.taking_pictures = False
             if self.current_part_number != part:
-                self.safe_update_message("The part changed during the camera check - "
+                self.safe_update_message("The part changed while its pictures were taken - "
                                          "press START again.", "red")
-                return
-            if self.no_cable:
-                # Nothing there to fail; the pop-up has said so
-                self.trace(f"NO CABLE - part {part}, test not started")
-                self.log_operator_action("TEST_NO_CABLE", "No cable found by the cameras, "
-                                                          "test not started")
-                self.safe_update_message("No cable in the fixture - place the cable and "
-                                         "press START again.", "red")
-            elif self.camera_failed_part():
-                self.save_camera_ng()
+            elif missing:
+                # Nothing to judge the cable by, so it fails whatever the
+                # PLC would say of it
+                self.after_camera_checks(self.save_camera_ng)
             else:
+                self.trace("PICTURES TAKEN - starting the PLC test")
                 self.start_plc_test()
 
-        self.after_camera_checks(checked)
+        try:
+            self.start_camera_checks(taken)
+        except Exception:
+            self.taking_pictures = False    # or every later result is ignored
+            raise
 
     def camera_failed_part(self):
         """True if a camera the app checked judged this cable NG or ERROR.
@@ -904,7 +911,7 @@ class EOLTesterGUI:
                 or (self.cam1_by_app and self.cam1Result in ("NG", "ERROR")))
 
     def save_camera_ng(self):
-        """Save a cable the cameras failed as NG, without testing it on the PLC."""
+        """Save a cable a camera had no picture of as NG, without testing it on the PLC."""
         self.trace(f"CAMERA NG - part {self.current_part_number} saved NG, PLC test not started")
         self.log_operator_action("TEST_CAMERA_NG", "Failed on the cameras, PLC test not started")
         self.reset_measurements()
@@ -914,8 +921,8 @@ class EOLTesterGUI:
 
         def ready_for_next():
             self.reset_test_parameters()
-            self.safe_update_message("Camera NG - cable saved as NG, not tested. "
-                                     "Load the next cable and press START.", "red")
+            self.safe_update_message("No picture from the camera - cable saved as NG, "
+                                     "not tested. Check the camera.", "red")
         self.root.after(1200, ready_for_next)
 
     def start_plc_test(self):
@@ -1960,10 +1967,18 @@ class EOLTesterGUI:
             stream.release()
         self.camera_streams = {}
 
-    def grab_camera(self, number):
-        """A frame from camera `number`, or None if it isn't a USB camera set up here."""
-        index, width, height = load_camera_config(self.camera_source(number))
-        return camera.grab(index, width, height) if index >= 0 else None
+    def take_pictures(self, number, checks):
+        """The frames camera `number` needs for `checks`, once nothing in its
+        view moves; none if it isn't a USB camera set up here."""
+        count = 3
+        if any(name == "STRIPES" for name, _ in checks):
+            # A second set to go by when the frames of the first disagree
+            count = 2 * stripe_check.FRAMES_REQUIRED
+        frames, still = camera.take_still(
+            *load_camera_config(self.camera_source(number)), count)
+        if frames and not still:
+            self.trace(f"CAM{number} still saw movement when its pictures were taken")
+        return frames
 
     def show_camera_idle(self, number):
         """Show whether a camera is on or off, until a test gives it PASS or NG."""
@@ -2108,8 +2123,9 @@ class EOLTesterGUI:
             checks.append(("OPTICAL", optical_check.for_camera(source)))
         return [(name, check) for name, check in checks if check.has_model(part_number)]
 
-    def check_camera(self, number, checks, part_number):
-        """Run each of a camera's checks on the part, on the worker thread.
+    def check_camera(self, number, checks, part_number, frames):
+        """Run each of a camera's checks on its pictures of the part, on the
+        worker thread.
 
         Returns what the camera found: its verdict, why, its picture with what
         each check found drawn on it, the picture's saved path, each check's
@@ -2124,7 +2140,7 @@ class EOLTesterGUI:
         verdicts, pictures = [], []
         for name, check in checks:
             try:
-                result = check.inspect(part_number)
+                result = check.inspect(part_number, frames=frames)
             except Exception as e:
                 result, error = None, str(e)
             else:
@@ -2176,8 +2192,12 @@ class EOLTesterGUI:
                                            " + ".join(found["seen"]))
         return found
 
-    def start_camera_checks(self):
-        """Check the part on both cameras, before its PLC test starts.
+    def start_camera_checks(self, taken=None):
+        """Take the part's pictures on both cameras, then judge them.
+
+        `taken` is called as soon as the pictures are in, with the numbers of
+        the cameras that had a check to run but gave no picture; START then
+        starts the PLC, which tests the cable while the pictures are judged.
 
         Each camera runs the checks taught for the part on it in Vision
         Settings: its stripe check, its object check and its optical
@@ -2204,6 +2224,8 @@ class EOLTesterGUI:
             self.cam2Result = "OFF"
             self.set_camera_status(2, "OFF")
             self.camera_checks_done = True
+            if taken:
+                taken([])
             return
 
         # A camera ticked off takes no picture and judges nothing: camera 1
@@ -2219,17 +2241,33 @@ class EOLTesterGUI:
                 self.set_camera_status(number, "CHECKING")
                 self.camera_view(number).set_readings(
                     [(name, "", "...") for name, _ in checks[number]])
-        out = {}
+        out, pictures = {}, {1: [], 2: []}
+        all_taken = threading.Event()
+
+        def take(number):
+            try:
+                pictures[number] = self.take_pictures(number, checks[number])
+            except Exception as e:
+                print(f"[CAM{number}] Could not take pictures: {e}")
 
         def work():
+            # Both at once, so the PLC waits no longer than for the slower
+            takers = [threading.Thread(target=take, args=(number,), daemon=True)
+                      for number in (1, 2) if on[number]]
+            for taker in takers:
+                taker.start()
+            for taker in takers:
+                taker.join()
+            all_taken.set()
             for number in (1, 2):
                 tag = f"CAM{number}"
                 try:
                     if checks[number]:
-                        out[number] = self.check_camera(number, checks[number], part_number)
+                        out[number] = self.check_camera(number, checks[number], part_number,
+                                                        pictures[number])
                     elif on[number]:
-                        frame = self.grab_camera(number)
-                        if frame is not None:
+                        if pictures[number]:
+                            frame = pictures[number][-1]
                             out[number] = {"frame": frame, "image": captures.save(
                                 frame, tag, part_number, "" if number == 1 else "OFF")}
                 except Exception as e:
@@ -2239,10 +2277,23 @@ class EOLTesterGUI:
         worker.start()
 
         def wait():
+            nonlocal taken
+            if taken and all_taken.is_set():
+                # By after(), as starting the PLC can stop on a message box
+                # and the verdicts must not wait for that
+                self.root.after(0, taken, [n for n in (1, 2) if checks[n] and not pictures[n]])
+                taken = None
             if worker.is_alive():
-                self.root.after(50, wait)
+                self.root.after(20, wait)
                 return
             self.camera_check_running = False
+            if self.partNumber != part_number:
+                # Another part was loaded meanwhile: these verdicts are not its
+                for number in (1, 2):
+                    self.show_camera_idle(number)
+                if self.after_camera_checks_do:
+                    self.start_camera_checks()
+                return
             found = {number: out.get(number, {}) for number in (1, 2)}
             self.cam1Image = found[1].get("image")
             self.cam2Image = found[2].get("image")
@@ -2274,6 +2325,8 @@ class EOLTesterGUI:
             if problems:
                 self.safe_update_message("  |  ".join(problems), "red")
             if self.no_cable:
+                self.trace(f"NO CABLE - part {part_number}")
+                self.log_operator_action("TEST_NO_CABLE", "No cable found by the cameras")
                 self.show_camera_ng_popup(
                     [(f"CAM{n}", found[n].get("frame")) for n in (1, 2)
                      if found[n].get("no_cable")], "ERROR", "NO CABLE")
@@ -2297,8 +2350,9 @@ class EOLTesterGUI:
     def after_camera_checks(self, then):
         """Call `then` once this test's camera checks are in.
 
-        START runs them before the PLC test. If a result comes in without
-        them, saving waits for them; if they never started, they run now.
+        START takes their pictures before the PLC test and judges them during
+        it. If the PLC's result comes in first, saving waits for them; if
+        they never started, they run now.
         """
         if self.camera_checks_done:
             then()
@@ -2662,6 +2716,16 @@ class EOLTesterGUI:
 
     def finish_test_cycle(self):
         """Save the scored part, then get ready for the next one."""
+        if self.no_cable and self.pictures_first:
+            # The PLC ran with nothing in the fixture: there is no part to save
+            self.trace("NOT SAVED - no cable in the fixture")
+
+            def ready():
+                self.prepare_next_cycle()
+                self.safe_update_message("No cable in the fixture, nothing saved - place "
+                                         "the cable and press START again.", "red")
+            self.root.after(1200, ready)
+            return
         try:
             self.complete_test_cycle()
         finally:
@@ -5011,6 +5075,10 @@ class EOLTesterGUI:
                     # still holds from the test just scored is not a new
                     # result, so wait until both drop before accepting another.
                     if test_ok_result or test_ng_result:
+                        if self.taking_pictures:
+                            # START was pressed again and the PLC has not
+                            # been started for it: this is an older result
+                            self.awaiting_result_clear = True
                         if (not getattr(self, 'rcvdTestRslt', False)
                                 and not self.awaiting_result_clear):
                             self.rcvdTestRslt = True
@@ -5190,6 +5258,7 @@ class EOLTesterGUI:
         self.camera_checks_done = False
         self.after_camera_checks_do = None
         self.cam1_by_app = False
+        self.pictures_first = False
         if hasattr(self, 'cam2_view'):
             self.show_camera_idle(2)
             self.cam2_view.resume()
