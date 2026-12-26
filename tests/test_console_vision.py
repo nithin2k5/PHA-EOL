@@ -186,12 +186,15 @@ class ConsoleVisionTest(unittest.TestCase):
             self.result()
             self.assertEqual(order, ["OK", False, True])
 
-    def push_button(self, status=None):
+    def push_button(self):
         """A console that reads the push button, with a PLC at HOME."""
         self.button = False
         self.gui.pushButtonPLCAddress, self.gui.machineOnPLCCoilAddress = "P0008", "M1000"
         self.gui.process_addresses = [f"M{n}" for n in range(8)]
-        self.gui.latest_plc_status = status or {"M0": True, "M1": True}
+        self.gui.latest_plc_status = {"M0": True, "M1": True}
+        self.coils = [True, True] + [False] * 6
+        self.gui.plc_client.read_coils.side_effect = lambda *a, **kw: mock.Mock(
+            isError=lambda: False, bits=self.coils)
         self.gui.plc_client.read_discrete_inputs.side_effect = lambda *a, **kw: mock.Mock(
             isError=lambda: False, bits=[self.button])
         self.addCleanup(setattr, self.gui, "watching_push_button", False)
@@ -213,7 +216,8 @@ class ConsoleVisionTest(unittest.TestCase):
         self.gui.save_testing_data.side_effect = order.append
         self.gui.start_plc_test.side_effect = lambda: (
             order.append("start"), setattr(self.gui, "plc_test_started", time.time()),
-            setattr(self.gui, "latest_plc_status", {"M0": True}))       # it leaves HOME
+            self.coils.__setitem__(1, False),       # it leaves HOME
+            setattr(self.gui, "latest_plc_status", {"M0": True}))
         self.stream.frame = drawn.scene(seed=3)
         with mock.patch.object(self.gui, "write_named_coil",
                                side_effect=lambda name, address, on: order.append(on) or True):
@@ -235,7 +239,7 @@ class ConsoleVisionTest(unittest.TestCase):
         self.stream.frame = drawn.scene(seed=3)
         with mock.patch.object(self.gui, "start_check_async") as watched:
             self.gui.start_test_click()
-            self.gui.latest_plc_status = {"M0": True, "M1": False}
+            self.coils[1] = False       # the last poll still has it at HOME
             self.until(lambda: watched.called)
         self.gui.start_plc_test.assert_not_called()
 

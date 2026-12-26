@@ -48,12 +48,15 @@ class SerializedModbusClient:
 
     The status worker thread and the Tk thread both talk to the PLC. On a
     serial line two requests in flight at once garble each other's frames,
-    so every call on the client goes through one lock.
+    so every call on the client goes through one lock. Callers take turns in
+    the order they came: with a plain lock the status reads, one straight
+    after another, could keep the push button's read waiting past the press.
     """
 
     def __init__(self, client):
         self._client = client
-        self._lock = threading.RLock()
+        self._turns = threading.Condition()
+        self._next_turn = self._now_serving = 0
 
     def __getattr__(self, name):
         attr = getattr(self._client, name)
@@ -61,8 +64,17 @@ class SerializedModbusClient:
             return attr
 
         def call(*args, **kwargs):
-            with self._lock:
+            with self._turns:
+                turn = self._next_turn
+                self._next_turn += 1
+                while turn != self._now_serving:
+                    self._turns.wait()
+            try:
                 return attr(*args, **kwargs)
+            finally:
+                with self._turns:
+                    self._now_serving += 1
+                    self._turns.notify_all()
         return call
 
 
@@ -890,6 +902,10 @@ class EOLTesterGUI:
 
         def taken(missing):
             self.taking_pictures = False
+            if self.pushButtonPLCAddress:
+                # As it is now, not as last polled: it may just have started
+                self.latest_plc_status = (self.read_process_status_values()
+                                          or self.latest_plc_status)
             if self.current_part_number != part:
                 self.safe_update_message("The part changed while its pictures were taken - "
                                          "press START again.", "red")
@@ -2734,6 +2750,9 @@ class EOLTesterGUI:
             else:
                 # The cameras checked the cable when START was pressed, or
                 # check it now; it is saved once their verdicts are in
+                if self.pushButtonPLCAddress and not self.plc_test_started:
+                    self.trace(f"THE PLC RAN WITHOUT THE CONSOLE - no press was seen at "
+                               f"{self.pushButtonPLCAddress}, so the cable is only checked now")
                 if not self.camera_checks_done:
                     self.hold_machine()
                 self.after_camera_checks(self.finish_test_cycle)
