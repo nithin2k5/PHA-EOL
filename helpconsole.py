@@ -426,6 +426,30 @@ class HelpConsole(Page):
             "where it was taught and a little round it.",
         ))
 
+    # As print_barcode_label_async() in test_console.py fills them in
+    LABEL_PLACEHOLDERS = (
+        ("@traceabilityCode@", "The cable's traceability code, which the scan "
+                               "looks for."),
+        ("@lotNo@", "The cable's lot number, 7 digits, such as 0000062."),
+        ("@partNumber@", "Part number."),
+        ("@modelName@", "Model name."),
+        ("@alcCode@", "ALC code the part was loaded with."),
+        ("@vendorCode@", "Vendor code, from Settings."),
+        ("@eoNumber@", "EO number, from Settings."),
+        ("@specialData@", "Special data, from Settings."),
+        ("@initialID@", "Initial ID, from Settings."),
+        ("@supplierSection@", "Supplier section, from Settings."),
+        ("@L1MaxValue@", "Highest L1 of the test, such as 5.0. The same for "
+                         "@L2MaxValue@, @L3MaxValue@ and @L4MaxValue@."),
+        ("@P01Value@", "P1 with its sign, such as +2.00. The same for "
+                       "@P02Value@, @P03Value@ and @P04Value@."),
+        ("@ddMMyy@", "Date of printing: day, month, year, such as 261226."),
+        ("@HH:mm:ss@", "Time of printing, such as 12:00:10."),
+        ("@machineID@", "This machine's ID."),
+        ("@machineID_NoAlphabet@", "The machine ID without its first two "
+                                   "characters."),
+    )
+
     def build_labels(self, body):
         """The printed label, its scan, and the labels on the part's image."""
         printed = self.card(body, "The printed label", icon='clipboard')
@@ -444,6 +468,17 @@ class HelpConsole(Page):
                         "the .config file. Here: "
                         + str(config.get('LABEL_PRINTER_NAME', 'EOL_LABEL_PRNTR')) + "."),
         ))
+
+        fields = self.card(body, "Placeholders in the label file", icon='list')
+        self.paragraph(fields,
+                       "Write these in the .prn file where the value belongs. "
+                       "Each is replaced as the label is printed. Capital and "
+                       "small letters have to match, with an @ at both ends; "
+                       "anything else is printed as it stands.")
+        self.rows(fields, self.LABEL_PLACEHOLDERS)
+        self.paragraph(fields,
+                       "The label's barcode has to contain @traceabilityCode@, "
+                       "or its scan is always NG.")
 
         scan = self.card(body, "Scanning the printed label", icon='list')
         self.paragraph(scan,
