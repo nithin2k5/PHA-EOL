@@ -9,6 +9,7 @@ import tkinter as tk
 
 import config
 import db
+import data_files
 import ui
 
 # Used when the machine has no SUPPORT_COMPANY of its own in .config.
@@ -153,6 +154,7 @@ class HelpConsole(Page):
         ))
 
         self.build_starting(body)
+        self.build_process_status(body)
         self.build_vision(body)
 
         login = self.card(body, "Signing in", icon='shield')
@@ -211,6 +213,76 @@ class HelpConsole(Page):
             ("Wait", "The last cable is still being checked or saved."),
         ))
 
+    # What each address in ProcessStatus.txt is, in the file's order (as
+    # PROCESS_COIL_NAMES in test_console.py), and what it means
+    PROCESS_STATUS = (
+        ("AUTO", "The PLC is in automatic mode. It has to be on to test."),
+        ("HOME", "The machine is at its home position."),
+        ("PULL1 OK", "The 1st pull, the load test, passed."),
+        ("PULL1 NG", "The 1st pull failed."),
+        ("PULL2 OK", "The 2nd pull, the length test, passed."),
+        ("PULL2 NG", "The 2nd pull failed."),
+        ("RESULT OK", "The PLC's test is over and the cable passed."),
+        ("RESULT NG", "The PLC's test is over and the cable failed."),
+        ("CAM1 OK", "Vision PASS: M0088, which the application sends "
+                    "after its own camera check."),
+        ("CAM1 NG", "Vision NG or ERROR: M0089, sent the same way."),
+        ("CAM1 ON", "The PLC has camera 1 switched on. Only shown in the "
+                    "terminal."),
+    )
+
+    @staticmethod
+    def process_addresses():
+        """The addresses in this machine's ProcessStatus.txt; none if it is
+        missing or empty."""
+        try:
+            with open(data_files.path(data_files.PROCESS_STATUS)) as f:
+                content = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            return []
+        return [address.strip() for address in content.split(',')] if content else []
+
+    def build_process_status(self, body):
+        """The PLC coils that show how far a test is, with this machine's
+        own addresses."""
+        card = self.card(body, "Process status from the PLC", icon='list')
+        self.paragraph(card,
+                       "The PLC shows how far a test is on these addresses. "
+                       "The lamps AUTO, HOME, 1st PULL, 2nd PULL and TEST "
+                       "RESULT on the Test console follow them: green for on "
+                       "or OK, red for NG, blue while waiting.")
+        addresses = self.process_addresses()
+        rows = []
+        for i, (name, meaning) in enumerate(self.PROCESS_STATUS):
+            address = addresses[i] if i < len(addresses) and addresses[i] else "not set"
+            rows.append((name, f"{address}  -  {meaning}"))
+        self.rows(card, rows)
+
+        names = {}
+        for (name, _), address in zip(self.PROCESS_STATUS, addresses):
+            if address:
+                names.setdefault(address, []).append(name)
+        for address, shared in names.items():
+            if len(shared) > 1:
+                self.paragraph(card,
+                               f"Check this: {address} is set for {' and '.join(shared)}. "
+                               f"They always come on together, so one of them is "
+                               f"wrong. Ask the PLC programmer for the right "
+                               f"address.")
+        if not addresses:
+            self.paragraph(card,
+                           "ProcessStatus.txt is missing from the application's "
+                           "folder, or empty, so results from the PLC may not be "
+                           "seen.")
+        self.paragraph(card,
+                       "They come from ProcessStatus.txt in the application's "
+                       "folder: one line, separated by commas, in the order "
+                       "above. Open the application again after changing it.")
+        self.paragraph(card,
+                       "RESULT OK or RESULT NG ends the test. The cable is then "
+                       "judged by the measured values against their limits and "
+                       "by the cameras; RESULT NG alone does not make it NG.")
+
     def build_vision(self, body):
         """The camera checks: what they look at, their results, teaching."""
         checks = self.card(body, "The camera checks", icon='camera')
@@ -249,11 +321,28 @@ class HelpConsole(Page):
                        "PLC test says, and it gets no label. If the "
                        "pictures come first and a camera gives none, the PLC "
                        "test does not start.")
-        self.paragraph(results,
-                       "The PLC is told as well: M0088 comes on when every "
-                       "camera check passed, and M0089 for NG or ERROR. It "
-                       "goes off again once the cable is saved. For a part "
-                       "with no camera check taught, neither comes on.")
+
+        signals = self.card(body, "What the PLC is told", icon='list')
+        self.rows(signals, (
+            ("M0088 on", "Vision PASS: every camera check taught for the part "
+                         "passed."),
+            ("M0089 on", "Vision NG or ERROR, also when there is no cable or "
+                         "no picture."),
+            ("Both off", "No camera check is taught for the part, the cameras "
+                         "are switched off, or the check is not done yet."),
+        ))
+        self.paragraph(signals,
+                       "The signal comes on as soon as the camera check is "
+                       "done, and goes off about a second after the cable is "
+                       "saved. The PLC has to wait for it before it gives its "
+                       "result, or it comes too late to count there. "
+                       "After vision NG or ERROR the application saves the "
+                       "cable as NG either way.")
+        self.paragraph(signals,
+                       "To check it, look in the terminal for WRITE VISION "
+                       "PASS or WRITE VISION NG, followed by accepted. If the "
+                       "PLC does not react to an accepted signal, its program "
+                       "has to be checked.")
 
         teaching = self.card(body, "Teaching the stripes and the optical "
                                    "measurement", icon='box')
