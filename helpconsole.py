@@ -249,6 +249,11 @@ class HelpConsole(Page):
                        "PLC test says, and it gets no label. If the "
                        "pictures come first and a camera gives none, the PLC "
                        "test does not start.")
+        self.paragraph(results,
+                       "The PLC is told as well: M0088 comes on when every "
+                       "camera check passed, and M0089 for NG or ERROR. It "
+                       "goes off again once the cable is saved. For a part "
+                       "with no camera check taught, neither comes on.")
 
         teaching = self.card(body, "Teaching the stripes and the optical "
                                    "measurement", icon='box')

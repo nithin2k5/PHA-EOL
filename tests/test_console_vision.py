@@ -177,7 +177,8 @@ class ConsoleVisionTest(unittest.TestCase):
         self.gui.save_testing_data.side_effect = lambda status: order.append(status)
         self.gui.MACHINE_ON_OFF_TIME = 0
         with mock.patch.object(self.gui, "write_named_coil",
-                               side_effect=lambda name, address, on: order.append(on) or True):
+                               side_effect=lambda name, address, on: (
+                                   name != 'MACHINE ON' or order.append(on) or True)):
             self.stream.frame = drawn.scene(seed=3)
             self.result()       # started by the push button: not checked yet
             self.assertEqual(order, [False, "OK", False, True])
@@ -221,7 +222,8 @@ class ConsoleVisionTest(unittest.TestCase):
             setattr(self.gui, "latest_plc_status", {"M0": True}))
         self.stream.frame = drawn.scene(seed=3)
         with mock.patch.object(self.gui, "write_named_coil",
-                               side_effect=lambda name, address, on: order.append(on) or True):
+                               side_effect=lambda name, address, on: (
+                                   name != 'MACHINE ON' or order.append(on) or True)):
             before = self.stream.count
             self.press()
             self.until(lambda: order)
@@ -271,6 +273,29 @@ class ConsoleVisionTest(unittest.TestCase):
             self.coils[1] = False       # the last poll still has it at HOME
             self.until(lambda: watched.called)
         self.gui.start_plc_test.assert_not_called()
+
+    def test_plc_is_told_the_verdict(self):
+        self.gui.process_addresses = [f"M{n}" for n in range(8)] + ["M0088", "M0089"]
+        coils = {"M0088": True, "M0089": True}      # left on by a crash, say
+        with mock.patch.object(self.gui, "write_named_coil",
+                               side_effect=lambda name, address, on: (
+                                   coils.__setitem__(address, on) or True)):
+            self.start()                            # nothing taught: nothing sent
+            self.assertEqual(coils, {"M0088": True, "M0089": True})
+            self.teach()
+            for kw, told in (({}, (True, False)), (dict(foam_end=740), (False, True)),
+                             (dict(foam=False), (False, True)), ({}, (True, False))):
+                self.start(**kw)
+                self.assertEqual((coils["M0088"], coils["M0089"]), told, kw)
+                late = dict(coils)
+                self.result()
+                self.assertEqual((coils["M0088"], coils["M0089"]), (False, False))
+                # A poll from before it was taken back is no verdict of the PLC's
+                self.gui.update_camera_status(late)
+                self.assertEqual(self.gui.cam1Result, "")
+            self.gui.update_camera_status(coils)
+            self.gui.update_camera_status(dict(coils, M0088=True))      # the PLC's own
+            self.assertEqual(self.gui.cam1Result, "PASS")
 
     def test_error_showing_the_verdict_still_saves_ng(self):
         self.teach()

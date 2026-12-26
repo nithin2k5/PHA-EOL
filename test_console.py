@@ -596,6 +596,7 @@ class EOLTesterGUI:
         self.plc_test_started = None        # when the PLC was told to start, until its test is over
         self.push_button_pressed = False    # set by watch_push_button(), taken by the window
         self.watching_push_button = False
+        self.vision_signal = None           # what the PLC was last told of the cameras' verdict
         self.cam1_by_app = False            # camera 1 judged here, not by the PLC
         self.no_cable = False               # a stripe check found no cable in the fixture
         self.resetPLCOnFormClosing = False
@@ -1901,12 +1902,15 @@ class EOLTesterGUI:
         """
         if len(self.process_addresses) < 10:
             return
-        # The app checked camera 1 itself for this part; that verdict stands
-        if self.cam1_by_app:
-            return
-
         cam_ok = status_values.get(self.process_addresses[8], False)
         cam_ng = status_values.get(self.process_addresses[9], False)
+        # The console's own signal to the PLC, and what the polls still hold
+        # of it after it is taken back, is not the PLC's verdict
+        if self.vision_signal == "CLEARED" and not cam_ok and not cam_ng:
+            self.vision_signal = None
+        # The app checked camera 1 itself for this part; that verdict stands
+        if self.cam1_by_app or self.vision_signal:
+            return
 
         if not self.camera_check_on(1):
             text, fill = "OFF", self.SILVER
@@ -2313,6 +2317,9 @@ class EOLTesterGUI:
 
         worker = threading.Thread(target=work, daemon=True)
         worker.start()
+        # After the pictures are under way, which these writes would delay
+        if any(checks.values()):
+            self.clear_vision_signal()
 
         def wait():
             nonlocal taken
@@ -2332,6 +2339,9 @@ class EOLTesterGUI:
                 if self.after_camera_checks_do:
                     self.start_camera_checks()
                 return
+            if any(checks.values()):
+                self.send_vision_signal(all(
+                    out.get(n, {}).get("verdict") == "PASS" for n in (1, 2) if checks[n]))
             try:
                 found = {number: out.get(number, {}) for number in (1, 2)}
                 self.cam1Image = found[1].get("image")
@@ -2392,6 +2402,27 @@ class EOLTesterGUI:
                 then()
 
         wait()
+
+    # The coils that tell the PLC what the cameras found
+    VISION_OK_COIL = "M0088"
+    VISION_NG_COIL = "M0089"
+
+    def send_vision_signal(self, passed):
+        """Tell the PLC the cameras' verdict on this cable: M0088 when every
+        check passed, M0089 for NG or ERROR. It stays on until the cable is
+        saved and cleared away, or the next one is checked."""
+        self.vision_signal = "PASS" if passed else "NG"
+        coil = self.VISION_OK_COIL if passed else self.VISION_NG_COIL
+        if not self.plc_client or not self.write_named_coil(
+                f"VISION {self.vision_signal}", coil, True):
+            self.trace(f"VISION {self.vision_signal} was not sent to the PLC")
+
+    def clear_vision_signal(self):
+        """Switch both vision coils off, so no cable gets the last one's verdict."""
+        self.vision_signal = "CLEARED"
+        if self.plc_client:
+            self.write_named_coil("VISION PASS", self.VISION_OK_COIL, False)
+            self.write_named_coil("VISION NG", self.VISION_NG_COIL, False)
 
     def after_camera_checks(self, then):
         """Call `then` once this test's camera checks are in.
@@ -3452,6 +3483,8 @@ class EOLTesterGUI:
                 print("Status monitoring stopped")
             
             self.watching_push_button = False
+            if self.vision_signal in ("PASS", "NG"):
+                self.clear_vision_signal()
 
             # Stop all blinking labels
             self.stop_all_label_blinking()
@@ -5479,6 +5512,8 @@ class EOLTesterGUI:
         self.cam1_by_app = False
         self.pictures_first = False
         self.plc_test_started = None
+        if self.vision_signal in ("PASS", "NG"):
+            self.clear_vision_signal()
         if hasattr(self, 'cam2_view'):
             self.show_camera_idle(2)
             self.cam2_view.resume()
